@@ -810,7 +810,7 @@
         <div class="row" style="margin:2px 0 6px;position:relative">
           <span class="muted" id="yl-count"></span>
           <span style="flex:1"></span>
-          <button class="primary mini" id="yl-start" title="一次性导出本数据源全部有怪地图 → .exports/yolo/&lt;时间戳&gt;/（YOLO 格式：images/ labels/ dataset.yaml）">▶ 导出全部</button>
+          <button class="primary mini" id="yl-start" title="导出全部有怪地图 → .exports/yolo/&lt;时间戳&gt;/ 自包含训练包：images/ + labels/（YOLO 标注）+ dataset.yaml + train.bat —— 双击 train.bat 自动装环境（Python/PyTorch）并开始训练">▶ 导出全部</button>
           <button class="mini" id="yl-stop" hidden>■ 停止</button>
           <button class="mini" id="yl-cfg-btn" title="导出设置：随机布局 / 每布局窗口数 / 分辨率 / 类别">⚙</button>
           <div class="optpop" id="yl-cfg-pop" hidden style="width:300px;left:auto;right:0;top:32px">
@@ -3104,7 +3104,7 @@ const MODE_HINT = {
   skill: "左侧选职业和技能 → 看特效动画 / 导出",
   dmg: "左侧选数字样式 → 输入数字实时预览 / 导出",
   battle: "🎲 换一批重新抽 → 自动打怪",
-  yolo: "选范围和类别 → 开始导出 → 拿 _preview.jpg 先核对标注",
+  yolo: "导出 → 拿 _preview.jpg 核对标注 → 双击包里 train.bat 直接训练",
 };
 let MODE = "map";
 function setMode(m) {
@@ -4369,8 +4369,9 @@ async function yoloPoll() {
   }
   if (d.out)
     $("#yl-out").textContent =
-      `输出目录：${d.out} —— YOLO 格式（images/ + labels/ + dataset.yaml），`
-      + `训练：yolo detect train data=<目录>/dataset.yaml model=yolo11s.pt imgsz=960`;
+      `输出目录：${d.out} —— 自包含 YOLO 训练包（images/ + labels/ + dataset.yaml + train.bat），`
+      + `双击里面的 train.bat 就会自动装环境（Python/PyTorch）并开始训练；`
+      + `训练前先看 _preview.jpg 抽检标注，标注名字表在 annotations.jsonl`;
   if (d.running) YLTIMER = setTimeout(yoloPoll, 800);
 }
 
