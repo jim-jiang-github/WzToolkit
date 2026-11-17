@@ -4356,8 +4356,14 @@ async function yoloPoll() {
     $("#yl-prog").hidden = false;
     $("#yl-stage").textContent = d.error ? "出错"
       : (d.running ? (d.stage || "跑着…") : "完成");
-    const pct = d.total ? Math.round(d.done / d.total * 100) : (d.running ? 0 : 100);
-    $("#yl-pct").textContent = d.total ? `${d.done}/${d.total}（${pct}%）` : "";
+    // 进度条按「整张图」走（total_maps = 本轮地图总数，固定 339）：
+    // 窗口级 done/total 是边跑边累计的，直接用会一直停在 99% 虚高
+    const tm = d.total_maps || 0;
+    const pct = tm ? Math.round(d.maps / tm * 100)
+      : (d.total ? Math.round(d.done / d.total * 100) : (d.running ? 0 : 100));
+    $("#yl-pct").textContent = tm
+      ? `${d.maps}/${tm} 图 · ${d.done}/${d.total} 窗（${pct}%）`
+      : (d.total ? `${d.done}/${d.total}（${pct}%）` : "");
     $("#yl-fill").style.width = pct + "%";
     $("#yl-sub").textContent = d.images
       ? `已出 ${d.images} 张图 · 框：怪 ${d.boxes.mob} / BOSS ${d.boxes.boss} / 掉落 ${d.boxes.drop} / 玩家 ${d.boxes.player}`

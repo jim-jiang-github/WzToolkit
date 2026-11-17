@@ -5229,7 +5229,7 @@ def c_clear_cache() -> dict:
 
 YOLO_CLASSES = ["mob", "boss", "drop", "player"]
 _yjob: dict = {"running": False, "error": "", "stage": "", "done": 0, "total": 0,
-               "log": [], "out": "", "url": "", "images": 0, "maps": 0,
+               "log": [], "out": "", "url": "", "images": 0, "maps": 0, "total_maps": 0,
                "boxes": {k: 0 for k in YOLO_CLASSES}, "failed": []}
 _ylock = threading.Lock()
 _ystop = threading.Event()
@@ -5773,9 +5773,10 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
         for p in (d_tr, d_va, l_tr, l_va):
             p.mkdir(parents=True, exist_ok=True)
         with _ylock:
-            # 窗口数逐图逐布局才知道（地面长度决定），边跑边累计
+            # 窗口数逐图逐布局才知道（地面长度决定），边跑边累计；total_maps 固定
+            # = 本轮地图总数，进度条按「整张图」走（窗口级 total 会一直 99% 虚高）
             _yjob.update(running=True, error="", stage="准备", done=0,
-                         total=0, images=0, maps=0,
+                         total=0, images=0, maps=0, total_maps=len(maps),
                          boxes={k: 0 for k in YOLO_CLASSES}, failed=[],
                          out=str(run), url="")
         samples: list = []
@@ -6012,7 +6013,8 @@ def c_yolo_export(body: dict) -> dict:
     with _ylock:
         _yjob.update(running=True, error="", stage="启动", done=0,
                      total=0, log=[], out="", url="",
-                     images=0, maps=0, boxes={k: 0 for k in YOLO_CLASSES},
+                     images=0, maps=0, total_maps=len(maps),
+                     boxes={k: 0 for k in YOLO_CLASSES},
                      failed=[])
     threading.Thread(target=_yolo_run,
                      args=(maps, mode, layouts, sizes, val_pct, flags,
