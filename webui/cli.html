@@ -819,6 +819,9 @@
             <div class="optgrp">每布局最多窗口（0 = 不限）</div>
             <input type="text" id="yl-cfg-maxv" value="32" style="width:72px;min-width:0"
                    title="沿地面每 120px 一个站位点、视窗 1366px，相邻窗口重叠约 91%——封顶 32 几乎不损失信息，整库体积/耗时才可控">
+            <div class="optgrp">并发线程（同时合成几张地图，1-8）</div>
+            <input type="text" id="yl-cfg-workers" value="3" style="width:72px;min-width:0"
+                   title="多线程并发导出：每线程独立走一张图的「导出→合成怪/掉落/玩家→落盘标注」。随机坐标全部按 seed 决定，并行结果和单线程一致；线程越多越快也越吃内存（每线程一张整图底图），导出时浏览地图可能变卡">
             <div class="optgrp">窗口分辨率</div>
             <select id="yl-cfg-size" style="width:140px">
               <option value="1366x768">1366×768（客户端默认）</option>
@@ -4042,7 +4045,7 @@ function yoloAllMobMaps() {
 }
 
 /* ---- 导出设置（⚙ 弹层）：全量导出的参数，改完即存 localStorage ---- */
-const YLCFG = { lay: 2, maxv: 32, size: "1366x768",
+const YLCFG = { lay: 2, maxv: 32, size: "1366x768", workers: 3,
                 mob: true, boss: true, drop: true, player: true };
 const YLCFG_KEY = "wz-yl-cfg-v1";
 
@@ -4053,17 +4056,20 @@ function ylCfgSum() {
   $("#yl-cfgsum").textContent =
     `▶ 导出 ${n ? n + " 张" : "全部有怪地图"}（每张沿地面自动采窗）`
     + ` · 随机布局 ${YLCFG.lay} · 每布局 ${YLCFG.maxv || "不限"} 窗 · ${YLCFG.size}`
+    + ` · ${YLCFG.workers} 线程并发`
     + ` · 类别：${cls.join(" / ") || "无"} · 全部进 train`;
 }
 
 function ylCfgSave() {
   YLCFG.lay = Math.max(1, Math.min(8, parseInt($("#yl-cfg-lay").value, 10) || 2));
   YLCFG.maxv = Math.max(0, Math.min(64, parseInt($("#yl-cfg-maxv").value, 10) || 0));
+  YLCFG.workers = Math.max(1, Math.min(8, parseInt($("#yl-cfg-workers").value, 10) || 3));
   YLCFG.size = $("#yl-cfg-size").value || "1366x768";
   for (const k of ["mob", "boss", "drop", "player"])
     YLCFG[k] = $("#yl-cfg-" + k).checked;
   $("#yl-cfg-lay").value = YLCFG.lay;
   $("#yl-cfg-maxv").value = YLCFG.maxv;
+  $("#yl-cfg-workers").value = YLCFG.workers;
   try { localStorage.setItem(YLCFG_KEY, JSON.stringify(YLCFG)); } catch (e) {}
   ylCfgSum();
   ylRender();
@@ -4076,6 +4082,7 @@ function ylCfgLoad() {
   } catch (e) {}
   $("#yl-cfg-lay").value = YLCFG.lay;
   $("#yl-cfg-maxv").value = YLCFG.maxv;
+  $("#yl-cfg-workers").value = YLCFG.workers;
   $("#yl-cfg-size").value = YLCFG.size;
   for (const k of ["mob", "boss", "drop", "player"])
     $("#yl-cfg-" + k).checked = YLCFG[k];
@@ -4401,6 +4408,7 @@ async function yoloStart() {
     const body = {
       maps, cls: CLSMODE,
       layouts: YLCFG.lay, size: YLCFG.size, max_views: YLCFG.maxv,
+      workers: YLCFG.workers,
       mob: YLCFG.mob, boss: YLCFG.boss, drop: YLCFG.drop, player: YLCFG.player,
     };
     // 当前地图手动精调过窗口 → 这张图按你摆的位置导，其余图自动采样
@@ -4422,7 +4430,7 @@ $("#yl-cfg-btn").onclick = (e) => {
   pop.hidden = !pop.hidden;
   if (!pop.hidden) ylCfgLoad();          // 每次打开回填当前设置
 };
-for (const id of ["yl-cfg-lay", "yl-cfg-maxv", "yl-cfg-size", "yl-cfg-mob",
+for (const id of ["yl-cfg-lay", "yl-cfg-maxv", "yl-cfg-workers", "yl-cfg-size", "yl-cfg-mob",
                   "yl-cfg-boss", "yl-cfg-drop", "yl-cfg-player"]) {
   const el = $("#" + id);
   el.onchange = ylCfgSave;

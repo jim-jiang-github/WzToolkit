@@ -3372,11 +3372,44 @@ def _char_dump(spec: dict) -> tuple[dict, Path, str]:
     return data, outdir, key
 
 
+# 进程内渲染结果 memo + 每键锁（2026-11-17 并行导出）：随机玩家按选装哈希
+# 落 .cache/char/<key>/，两个线程抽到同一套选装时若并发渲染，会同时重写
+# 同一批帧 PNG（内容相同但可能撕裂对方正在读的文件）——per-key 锁保证同 key
+# 只渲一次，memo 让后续窗口直接复用结果（省掉重复合成）。
+_CHAR_MEMO: "OrderedDict[str, dict]" = OrderedDict()
+_CHAR_MEMO_CAP = 64
+_CHAR_KEY_LOCKS: dict[str, threading.Lock] = {}
+
+
 def c_char_render(spec: dict) -> dict:
     """把一套选装渲染成动画帧 PNG（1x 客户端像素），返回帧表 + 公共画布。"""
-    from PIL import Image
-
     sp = _char_spec(spec)
+    raw = json.dumps({**sp, "actions": sorted(sp["actions"])}, sort_keys=True)
+    ckey = hashlib.md5(raw.encode("utf-8")).hexdigest()[:16]
+    with _MEMO_LOCK:
+        hit = _CHAR_MEMO.get(ckey)
+        if hit is not None:
+            _CHAR_MEMO.move_to_end(ckey)
+            return hit
+        kl = _CHAR_KEY_LOCKS.setdefault(ckey, threading.Lock())
+    with kl:
+        with _MEMO_LOCK:                       # 等锁期间可能已被别的线程渲好
+            hit = _CHAR_MEMO.get(ckey)
+            if hit is not None:
+                _CHAR_MEMO.move_to_end(ckey)
+                return hit
+        res = _char_render_inner(sp)
+        with _MEMO_LOCK:
+            _CHAR_MEMO[ckey] = res
+            while len(_CHAR_MEMO) > _CHAR_MEMO_CAP:
+                _CHAR_MEMO.popitem(last=False)
+        return res
+
+
+def _char_render_inner(spec: dict) -> dict:
+    """c_char_render 的实际渲染（sp 已归一化，调用方持有 per-key 锁）。"""
+    from PIL import Image
+    sp = spec
     data, outdir, key = _char_dump(sp)
     frames = data.get("frames") or []
     if not frames:
@@ -5262,6 +5295,7 @@ _yjob: dict = {"running": False, "error": "", "stage": "", "done": 0, "total": 0
                "boxes": {k: 0 for k in YOLO_CLASSES}, "failed": []}
 _ylock = threading.Lock()
 _ystop = threading.Event()
+_ANN_LOCK = threading.Lock()   # annotations.jsonl 单写句柄，并行导出时追加要排队
 
 
 def _yolo_log(msg: str) -> None:
@@ -5763,13 +5797,23 @@ def _yolo_composite(mid: str, cls: bool, seed: str):
 def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
               val_pct: int, flags: dict, out_root: Path,
               windows: dict | None = None, cover: bool = False,
-              max_views: int = 0, li_off: int = 0) -> None:
+              max_views: int = 0, li_off: int = 0, workers: int = 3) -> None:
     # li_off：布局序号偏移（补导第 N 套布局时用，seed 也随之错开不重复）
+    # workers：并发线程数（2026-11-17 加）。**地图级并行**：每张图一条线程独立
+    # 走「导出 → 逐布局/逐窗口合成（怪/掉落/玩家随机坐标）→ 落盘 + 标注」。
+    # 正确性约定：所有随机都来自 random.Random(seed)（seed = 地图id:布局:窗口），
+    # 不碰全局 random —— 并行结果与单线程逐位一致；线程间共享的只有只读表
+    # （tiers/mobname/iname）、带锁缓存（帧解码 LRU / 角色渲染 memo / mob_meta
+    # 单飞）和进度（_ylock）+ 标注文件（_ANN_LOCK）。合成/JPEG 编码等 PIL 热区
+    # 会释放 GIL，多线程真提速；每线程同时持一张大底图，worker 越多越吃内存。
     from PIL import Image
+    from concurrent.futures import ThreadPoolExecutor, as_completed
     runs = out_root
     run = runs / time.strftime("%Y%m%d-%H%M%S")
     d_tr, d_va = run / "images" / "train", run / "images" / "val"
     l_tr, l_va = run / "labels" / "train", run / "labels" / "val"
+    workers = max(1, min(8, int(workers)))
+    ann = None
     try:
         ws = _need_ws()
         R = _render_mod()
@@ -5804,18 +5848,19 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
         with _ylock:
             # 窗口数逐图逐布局才知道（地面长度决定），边跑边累计；total_maps 固定
             # = 本轮地图总数，进度条按「整张图」走（窗口级 total 会一直 99% 虚高）
-            _yjob.update(running=True, error="", stage="准备", done=0,
-                         total=0, images=0, maps=0, total_maps=len(maps),
+            _yjob.update(running=True, error="", stage=f"并发×{workers} 渲染中",
+                         done=0, total=0, images=0, maps=0, total_maps=len(maps),
                          boxes={k: 0 for k in YOLO_CLASSES}, failed=[],
                          out=str(run), url="")
-        samples: list = []
-        n_img = 0
-        counts = {k: 0 for k in YOLO_CLASSES}
-        for ki, mid in enumerate(maps):
+        samples_all: list = []
+
+        def one_map(mid: str, ki: int) -> tuple[int, dict, list]:
+            """单张地图全流程（线程池任务）：返回 (本图张数, 本图框数, 抽检样本)。"""
+            n_img = 0
+            counts = {k: 0 for k in YOLO_CLASSES}
+            samples: list = []
             if _ystop.is_set():
-                _yolo_log("已停止")
-                break
-            _yjob["stage"] = f"地图 {mid}（{ki + 1}/{len(maps)}）"
+                return n_img, counts, samples
             try:
                 d = c_map_export(mid, preview=True, cls=(mode == "cls"), no_bg=True)
                 outdir = Path(d["dir"])
@@ -5825,15 +5870,16 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
                 iw, ih = int(ov["w"]), int(ov["h"])
                 if not mj.get("foothold"):
                     _yolo_log(f"跳过 {mid}：没有 foothold")
-                    continue
+                    return n_img, counts, samples
                 base = Image.open(outdir / "preview_nobg.png").convert("RGBA")
                 backs = mj.get("back") or []
                 tex = R.TexStore([str(outdir / "img")])
                 vr = d.get("vr") or _map_vr(outdir, mj)
             except Exception as e:                     # noqa: BLE001
-                _yjob["failed"].append([mid, str(e)])
+                with _ylock:
+                    _yjob["failed"].append([mid, str(e)])
                 _yolo_log(f"跳过 {mid}：{e}")
-                continue
+                return n_img, counts, samples
             # train/val 按「整张地图」划分：同一张图的相邻窗口几乎一样，随机切
             # 窗口会泄漏、验证 mAP 虚高。用 id 哈希而不是 id%100 —— 怀旧服页名
             # 大量以 0000 结尾，取尾两位会整段整段落进同一侧
@@ -5879,7 +5925,8 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
                                 shared_boxes.append((0, p))
                         shared_im = im
                     except Exception as e:             # noqa: BLE001
-                        _yjob["failed"].append([f"{mid}l{li}", str(e)])
+                        with _ylock:
+                            _yjob["failed"].append([f"{mid}l{li}", str(e)])
                         _yolo_log(f"{mid} 布局 {li} 合成失败：{e}")
                         continue
                 elif fixed:
@@ -5938,7 +5985,8 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
                                 elif flags["mob"]:
                                     wboxes.append((0, p))
                         except Exception as e:         # noqa: BLE001
-                            _yjob["failed"].append([f"{mid}l{li}w{vi}", str(e)])
+                            with _ylock:
+                                _yjob["failed"].append([f"{mid}l{li}w{vi}", str(e)])
                             _yolo_log(f"{mid} 窗口 {vi} 合成失败：{e}")
                             with _ylock:
                                 _yjob["done"] = _yjob.get("done", 0) + 1
@@ -5954,27 +6002,54 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
                         for (c, cx, cy, bw, bh) in lbl:
                             fh.write(f"{c} {cx:.6f} {cy:.6f} {bw:.6f} {bh:.6f}\n")
                     # 命名标注（怪名/物品名/玩家名）：annotations.jsonl 一行一图
-                    ann.write(json.dumps(
-                        {"file": f"images/{split}/{name}.jpg", "map": mid,
-                         "boxes": named}, ensure_ascii=False) + "\n")
+                    with _ANN_LOCK:
+                        ann.write(json.dumps(
+                            {"file": f"images/{split}/{name}.jpg", "map": mid,
+                             "boxes": named}, ensure_ascii=False) + "\n")
                     n_img += 1
                     for (c, *_rest) in lbl:
                         counts[YOLO_CLASSES[c]] += 1
                     if len(samples) < 16 and vi % max(1, len(views) // 4) == 0:
                         samples.append((img, lbl, W, H))
-                    _yjob["done"] = _yjob.get("done", 0) + 1
+                    with _ylock:
+                        _yjob["done"] = _yjob.get("done", 0) + 1
+            return n_img, counts, samples
+
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = {ex.submit(one_map, mid, ki): mid
+                    for ki, mid in enumerate(maps) if not _ystop.is_set()}
+            if _ystop.is_set():
+                _yolo_log("已停止")
+            done_maps = 0
+            tot_img = 0
+            tot_boxes = 0
+            for fu in as_completed(futs):
+                mid = futs[fu]
+                try:
+                    n_img, counts, samples = fu.result()
+                except Exception as e:                 # noqa: BLE001
+                    with _ylock:
+                        _yjob["failed"].append([mid, str(e)])
+                    _yolo_log(f"{mid} 失败：{e}")
+                    n_img, counts, samples = 0, {}, []
                 with _ylock:
-                    _yjob["images"] = n_img
-                    _yjob["boxes"] = dict(counts)
-                    _yjob["maps"] = ki + 1
+                    _yjob["images"] = _yjob.get("images", 0) + n_img
+                    for k2, v2 in counts.items():
+                        _yjob["boxes"][k2] = _yjob["boxes"].get(k2, 0) + v2
+                    done_maps += 1
+                    _yjob["maps"] = done_maps
+                    _yjob["stage"] = f"并发×{workers} · 已完成 {done_maps}/{len(futs)} 张图"
+                samples_all.extend(samples)
+                tot_img += n_img
+                tot_boxes += sum(counts.values())
         # 训练包（classes/dataset.yaml/train.bat/说明）+ 抽检图
         _yolo_trainpack(run)
-        _yolo_montage(samples, run / "_preview.jpg")
+        _yolo_montage(samples_all, run / "_preview.jpg")
         url = _res_url(run / "_preview.jpg") if (run / "_preview.jpg").exists() else ""
         with _ylock:
             _yjob.update(running=False, stage="完成", url=url)
         ann.close()
-        _yolo_log(f"完成：{n_img} 张图 / {sum(counts.values())} 个框 → {run}")
+        _yolo_log(f"完成：{tot_img} 张图 / {tot_boxes} 个框 → {run}")
         _yolo_log("训练包就绪：双击包里的 train.bat 自动装环境并开始训练")
     except Exception as e:                         # noqa: BLE001
         try:
@@ -6038,6 +6113,9 @@ def c_yolo_export(body: dict) -> dict:
     # 注意 0 是合法值（不限），不能写 `or 32` 兜底吞掉
     _mv = body.get("max_views")
     max_views = max(0, min(64, int(_mv))) if _mv not in (None, "") else 32
+    # 并发线程数（2026-11-17 加）：同时合成几张地图。随机坐标由 seed 决定不受
+    # 并发影响；线程多主要吃内存（每线程一张整图底图 + 纹理库）
+    workers = max(1, min(8, int(body.get("workers") or 3)))
     _ystop.clear()
     with _ylock:
         _yjob.update(running=True, error="", stage="启动", done=0,
@@ -6047,10 +6125,11 @@ def c_yolo_export(body: dict) -> dict:
                      failed=[])
     threading.Thread(target=_yolo_run,
                      args=(maps, mode, layouts, sizes, val_pct, flags,
-                           EXPORTS / "yolo", windows, cover, max_views),
+                           EXPORTS / "yolo", windows, cover, max_views,
+                           0, workers),
                      daemon=True).start()
     return {"started": True, "maps": len(maps),
-            "total": 0, "layouts": layouts, "sizes": sizes}
+            "total": 0, "layouts": layouts, "sizes": sizes, "workers": workers}
 
 
 def c_yolo_stop() -> dict:
