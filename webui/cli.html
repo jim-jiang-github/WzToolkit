@@ -4371,6 +4371,7 @@ async function yoloPoll() {
     $("#yl-out").textContent =
       `输出目录：${d.out} —— 自包含 YOLO 训练包（images/ + labels/ + dataset.yaml + train.bat），`
       + `双击里面的 train.bat 就会自动装环境（Python/PyTorch）并开始训练；`
+      + `想离线训练：把自己下的 yolo11s 权重改名 yolo11s.pt 丢进这个目录（不放就联网下）；`
       + `训练前先看 _preview.jpg 抽检标注，标注名字表在 annotations.jsonl`;
   if (d.running) YLTIMER = setTimeout(yoloPoll, 800);
 }

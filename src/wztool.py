@@ -5558,6 +5558,21 @@ rem ---- [3/4] dataset.yaml 的 path 改成当前目录（整个包挪到别的�
 "%PYEXE%" -c "import io,os,re;p=os.getcwd().replace(chr(92),'/');s=io.open('dataset.yaml',encoding='utf-8').read();io.open('dataset.yaml','w',encoding='utf-8',newline='\n').write(re.sub(r'(?m)^path:.*','path: '+p,s))"
 echo [3/4] dataset.yaml 已指向当前目录。
 
+rem ---- [4/4] 基座权重：包里有 .pt 就用包里的（不联网）；实在没有才让 ultralytics 下 ----
+rem 自己已经下好的权重（比如 yolo11s.zip）：改名为 yolo11s.pt 放到本文件旁边即可。
+rem 想在已训好的模型上接着练：把那个 best.pt 改名 continue.pt 放到本文件旁边。
+set "BASE="
+if exist "continue.pt" set "BASE=continue.pt"
+if not defined BASE if exist "yolo11s.pt" set "BASE=yolo11s.pt"
+if not defined BASE if exist "yolo11m.pt" set "BASE=yolo11m.pt"
+if not defined BASE if exist "yolo11l.pt" set "BASE=yolo11l.pt"
+if not defined BASE if exist "yolo11n.pt" set "BASE=yolo11n.pt"
+if not defined BASE if exist "yolov8s.pt" set "BASE=yolov8s.pt"
+if not defined BASE if exist "yolov8n.pt" set "BASE=yolov8n.pt"
+if not defined BASE for %%f in (*.pt) do if not defined BASE set "BASE=%%f"
+if not defined BASE set "BASE=yolo11s.pt"
+echo [4/4] 基座权重：%BASE%
+
 rem ---- [4/4] 训练（结果输出到 train\；重复运行存 train2\、train3\…，不覆盖） ----
 set "BATCH=-1"
 if not "%GPU%"=="1" (
@@ -5567,12 +5582,13 @@ if not "%GPU%"=="1" (
 echo [4/4] 开始训练：%EPOCHS% 轮，分辨率 %IMGSZ%，结果输出到 train\ ...
 rem 注意1：ultralytics 新版没有 __main__，python -m 跑不了，必须走 YOLO API
 rem 注意2：project='.' 会被 ultralytics 忽略退回 runs\detect\，必须传绝对路径
-"%PYEXE%" -c "import os; from ultralytics import YOLO; YOLO('yolov8n.pt').train(data='dataset.yaml', epochs=%EPOCHS%, imgsz=%IMGSZ%, batch=%BATCH%, project=os.getcwd(), name='train')"
+"%PYEXE%" -c "import os,sys; from ultralytics import YOLO; YOLO(sys.argv[1]).train(data='dataset.yaml', epochs=%EPOCHS%, imgsz=%IMGSZ%, batch=%BATCH%, project=os.getcwd(), name='train')" "%BASE%"
 
 echo.
 echo ============================================================
 if errorlevel 1 (
     echo  训练异常退出：往上翻看报错信息。
+    echo  若是下载基座权重的报错：把 yolo11s.pt 放到本文件旁边再双击一次（离线可用）。
 ) else (
     echo  训练完成！最优权重：train\weights\best.pt
     echo  曲线 / 混淆矩阵 / 验证图都在 train\ 目录里。
@@ -5593,12 +5609,19 @@ _Y_README_TXT = """WzToolkit YOLO 训练包（导出即得，双击即训）
   _preview.jpg         抽检拼图（训练前先看它确认标注贴合）
   train.bat            双击 = 自动装环境 + 开始训练
   _fetch-python.ps1    train.bat 调用：没有 Python 时下载便携版（15MB）
+  yolo11s.pt           （可选，自己放）基座权重，放进去就不用联网下载
 
 用法：双击 train.bat。它会：
   1. 没有可用的 Python 就自动下载便携版到 .pyruntime\\（不污染系统）
   2. 安装 ultralytics + PyTorch（检测到 NVIDIA 显卡自动装 CUDA 版）
   3. 把 dataset.yaml 的 path 改成当前目录（包挪到别的机器也能跑）
   4. 开始训练，结果输出到 train\\ 目录
+
+基座权重（放不放都能跑）：
+  默认用 yolo11s。自己下到的是 yolo11s.zip 之类的文件——改名成 yolo11s.pt，
+  丢在本文件旁边，train.bat 就会直接用它，不联网。
+  想在自己已训好的模型上接着练：把那个 best.pt 改名 continue.pt 放这里。
+  一个 .pt 都没有时才让 ultralytics 联网下载 yolo11s.pt（需要能访问 GitHub）。
 
 结果：train\\weights\\best.pt（最优权重）、train\\results.png（loss/mAP 曲线）。
 重跑：直接再双击，新一轮结果存到 train2\\、train3\\……不会覆盖旧结果。
