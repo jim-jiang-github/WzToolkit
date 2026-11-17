@@ -5449,6 +5449,189 @@ def _yolo_montage(samples: list, path: Path) -> None:
     out.save(path, quality=90)
 
 
+# ---- 「双击即训」训练包：train.bat + 便携 Python 下载器（随数据集一起导出） ----
+# ps1 刻意纯 ASCII：PowerShell 5.1 对无 BOM 的 ps1 按 ANSI 读，非中文 locale
+# 的机器上中文注释会变乱码，干脆全英文。
+_Y_FETCH_PS1 = r"""# Download a portable CPython 3.12 (nuget.org official build) into .\ .pyruntime\
+# Called by train.bat only. Same trick as WzToolkit's own build system.
+param([string]$Version = "3.12.4")
+$ErrorActionPreference = "Stop"
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
+
+$dst = Join-Path (Get-Location) ".pyruntime"
+$exe = Join-Path $dst "python.exe"
+if (Test-Path $exe) { Write-Host "[Python] .pyruntime already present, skip."; exit 0 }
+
+if (-not (Test-Path ".dl")) { New-Item -ItemType Directory -Force -Path ".dl" | Out-Null }
+$zip = Join-Path (Get-Location) ".dl\python.nupkg"
+$url = "https://www.nuget.org/api/v2/package/python/$Version"
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$curl = Join-Path $env:SystemRoot "System32\curl.exe"
+$ok = $false
+for ($i = 1; $i -le 3; $i++) {
+    try {
+        if (Test-Path $curl) {
+            & $curl -fL --silent --show-error --retry 2 --connect-timeout 30 -o $zip $url
+            if ($LASTEXITCODE -ne 0) { throw "curl exit code $LASTEXITCODE" }
+        } else {
+            $ProgressPreference = "SilentlyContinue"
+            Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing -TimeoutSec 600
+        }
+        $z = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $zip))
+        $z.Dispose()
+        $ok = $true
+        break
+    } catch {
+        Write-Host "[Python] download attempt $i failed: $($_.Exception.Message)"
+        if (Test-Path $zip) { Remove-Item -Force $zip -ErrorAction SilentlyContinue }
+        Start-Sleep -Seconds 2
+    }
+}
+if (-not $ok) { Write-Host "[ERROR] download failed (nuget.org unreachable?)"; exit 1 }
+
+$tmp = Join-Path (Get-Location) ".dl\extract"
+if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }
+[System.IO.Compression.ZipFile]::ExtractToDirectory((Resolve-Path $zip), $tmp)
+if (-not (Test-Path (Join-Path $tmp "tools\python.exe"))) {
+    Write-Host "[ERROR] unexpected package layout"; exit 1
+}
+New-Item -ItemType Directory -Force -Path $dst | Out-Null
+Copy-Item (Join-Path $tmp "tools\*") $dst -Recurse -Force
+Remove-Item -Recurse -Force $tmp
+Remove-Item -Force $zip -ErrorAction SilentlyContinue
+& $exe -m ensurepip --default-pip | Out-Null
+Write-Host "[Python] ready: $(& $exe -V)"
+exit 0
+"""
+
+_Y_TRAIN_BAT = r"""@echo off
+rem ============================================================
+rem  WzToolkit YOLO 训练包 —— 双击即训
+rem  自动：装 Python（没有就下载便携版）- 装 ultralytics/PyTorch - 开始训练
+rem  改轮数/分辨率：右键编辑本文件，改下面 EPOCHS / IMGSZ 两行
+rem ============================================================
+setlocal
+cd /d "%~dp0"
+
+set "EPOCHS=100"
+set "IMGSZ=1280"
+
+rem ---- [1/4] Python：优先包内便携版，其次系统 python，都没有就下载 ----
+set "PYEXE="
+if exist ".pyruntime\python.exe" set "PYEXE=.pyruntime\python.exe"
+if not defined PYEXE where python >nul 2>nul && set "PYEXE=python"
+if not defined PYEXE (
+    echo [1/4] 本机没有 Python，自动下载便携版 3.12（约 15MB，装进 .pyruntime\，不碰系统）...
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0_fetch-python.ps1"
+    if exist ".pyruntime\python.exe" set "PYEXE=.pyruntime\python.exe"
+)
+if not defined PYEXE (
+    echo.
+    echo [错误] Python 没装上：检查网络（要访问 nuget.org）后关掉窗口重试；
+    echo        或者自己装 Python 3.10+（安装时勾选 Add to PATH）再双击本文件。
+    pause
+    exit /b 1
+)
+echo [1/4] Python 就绪。
+
+rem ---- [2/4] 依赖：ultralytics + PyTorch（装一次；有 NVIDIA 装 CUDA 版） ----
+set "GPU=0"
+where nvidia-smi >nul 2>nul && set "GPU=1"
+"%PYEXE%" -c "import ultralytics, torch" >nul 2>nul
+if not errorlevel 1 goto deps_ok
+if "%GPU%"=="1" (
+    echo [2/4] 检测到 NVIDIA 显卡：安装 CUDA 版 PyTorch + ultralytics（首次约 2.5GB，要等一会）...
+    "%PYEXE%" -m pip install --quiet torch torchvision --index-url https://download.pytorch.org/whl/cu124
+) else (
+    echo [2/4] 未检测到 NVIDIA 显卡：安装 CPU 版（约 250MB）。CPU 训练很慢，仅建议用来跑通流程。
+)
+"%PYEXE%" -m pip install --quiet ultralytics
+if errorlevel 1 (
+    echo [错误] 依赖安装失败：检查网络（要访问 pypi.org / download.pytorch.org）后重试。
+    pause
+    exit /b 1
+)
+:deps_ok
+echo [2/4] 依赖就绪。
+
+rem ---- [3/4] dataset.yaml 的 path 改成当前目录（整个包挪到别的机器/路径也能跑） ----
+"%PYEXE%" -c "import io,os,re;p=os.getcwd().replace(chr(92),'/');s=io.open('dataset.yaml',encoding='utf-8').read();io.open('dataset.yaml','w',encoding='utf-8',newline='\n').write(re.sub(r'(?m)^path:.*','path: '+p,s))"
+echo [3/4] dataset.yaml 已指向当前目录。
+
+rem ---- [4/4] 训练（结果输出到 train\；重复运行存 train2\、train3\…，不覆盖） ----
+set "BATCH=-1"
+if not "%GPU%"=="1" (
+    set "IMGSZ=768"
+    set "BATCH=8"
+)
+echo [4/4] 开始训练：%EPOCHS% 轮，分辨率 %IMGSZ%，结果输出到 train\ ...
+rem 注意1：ultralytics 新版没有 __main__，python -m 跑不了，必须走 YOLO API
+rem 注意2：project='.' 会被 ultralytics 忽略退回 runs\detect\，必须传绝对路径
+"%PYEXE%" -c "import os; from ultralytics import YOLO; YOLO('yolov8n.pt').train(data='dataset.yaml', epochs=%EPOCHS%, imgsz=%IMGSZ%, batch=%BATCH%, project=os.getcwd(), name='train')"
+
+echo.
+echo ============================================================
+if errorlevel 1 (
+    echo  训练异常退出：往上翻看报错信息。
+) else (
+    echo  训练完成！最优权重：train\weights\best.pt
+    echo  曲线 / 混淆矩阵 / 验证图都在 train\ 目录里。
+)
+echo ============================================================
+pause
+"""
+
+_Y_README_TXT = """WzToolkit YOLO 训练包（导出即得，双击即训）
+================================================
+
+包内文件：
+  images\\train|val\\   训练/验证图（1366x768 客户端画面合成）
+  labels\\train|val\\   同名 YOLO txt 标注（4 类：mob / boss / drop / player）
+  annotations.jsonl    每张图一行：所有框 + 怪物名 / 物品名 / 玩家名
+  dataset.yaml         ultralytics 数据集描述
+  classes.txt          类别顺序（与 txt 第一列对应）
+  _preview.jpg         抽检拼图（训练前先看它确认标注贴合）
+  train.bat            双击 = 自动装环境 + 开始训练
+  _fetch-python.ps1    train.bat 调用：没有 Python 时下载便携版（15MB）
+
+用法：双击 train.bat。它会：
+  1. 没有可用的 Python 就自动下载便携版到 .pyruntime\\（不污染系统）
+  2. 安装 ultralytics + PyTorch（检测到 NVIDIA 显卡自动装 CUDA 版）
+  3. 把 dataset.yaml 的 path 改成当前目录（包挪到别的机器也能跑）
+  4. 开始训练，结果输出到 train\\ 目录
+
+结果：train\\weights\\best.pt（最优权重）、train\\results.png（loss/mAP 曲线）。
+重跑：直接再双击，新一轮结果存到 train2\\、train3\\……不会覆盖旧结果。
+改参：右键 train.bat → 编辑，改 EPOCHS（轮数）/ IMGSZ（分辨率）。
+整个包（含 .pyruntime）可以拷到任何 Windows 机器直接双击训练。
+"""
+
+
+def _yolo_trainpack(run: Path) -> None:
+    """把数据集目录补齐成自包含训练包：classes.txt / dataset.yaml（val 空时指回
+    train，ultralytics 不接受空验证集）/ train.bat（GBK+CRLF）/ 便携 Python 下载器
+    / 训练说明。双击 train.bat = 自动装环境 + 训练，用户 2026-11-17。"""
+    d_va = run / "images" / "val"
+    has_val = False
+    try:
+        has_val = next(d_va.iterdir(), None) is not None
+    except OSError:
+        pass
+    (run / "classes.txt").write_text("\n".join(YOLO_CLASSES) + "\n", encoding="utf-8")
+    val_line = "images/val" if has_val else "images/train"
+    note = "" if has_val else "# val 为空：全部进 train，val 指回 train（空验证集 ultralytics 会报错）\n"
+    (run / "dataset.yaml").write_text(
+        f"path: {run.as_posix()}\ntrain: images/train\n{note}val: {val_line}\n"
+        f"nc: {len(YOLO_CLASSES)}\nnames: {json.dumps(YOLO_CLASSES)}\n",
+        encoding="utf-8")
+    (run / "_fetch-python.ps1").write_text(_Y_FETCH_PS1, encoding="ascii",
+                                           newline="\r\n")
+    (run / "train.bat").write_bytes(
+        _Y_TRAIN_BAT.replace("\n", "\r\n").encode("gbk"))
+    (run / "训练说明.txt").write_text(_Y_README_TXT, encoding="utf-8-sig",
+                                      newline="\r\n")
+
+
 def _yolo_windows_query(mid: str, size: str = "", cls: bool = False) -> dict:
     """手动精调模式：给一张图按地面自动均布「建议相机窗口」+ VR 合法范围
     （都是预览图像素坐标）。
@@ -5731,18 +5914,15 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
                     _yjob["images"] = n_img
                     _yjob["boxes"] = dict(counts)
                     _yjob["maps"] = ki + 1
-        # dataset.yaml / classes.txt / 抽检图
-        (run / "classes.txt").write_text("\n".join(YOLO_CLASSES) + "\n", encoding="utf-8")
-        (run / "dataset.yaml").write_text(
-            f"path: {run.as_posix()}\ntrain: images/train\nval: images/val\n"
-            f"nc: {len(YOLO_CLASSES)}\nnames: {json.dumps(YOLO_CLASSES)}\n",
-            encoding="utf-8")
+        # 训练包（classes/dataset.yaml/train.bat/说明）+ 抽检图
+        _yolo_trainpack(run)
         _yolo_montage(samples, run / "_preview.jpg")
         url = _res_url(run / "_preview.jpg") if (run / "_preview.jpg").exists() else ""
         with _ylock:
             _yjob.update(running=False, stage="完成", url=url)
         ann.close()
         _yolo_log(f"完成：{n_img} 张图 / {sum(counts.values())} 个框 → {run}")
+        _yolo_log("训练包就绪：双击包里的 train.bat 自动装环境并开始训练")
     except Exception as e:                         # noqa: BLE001
         try:
             ann.close()
