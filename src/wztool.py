@@ -36,6 +36,7 @@ import importlib.util
 import io
 import json
 import math
+import multiprocessing
 import os
 import random
 import re
@@ -44,7 +45,8 @@ import struct
 import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from collections import OrderedDict
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 # 图片找图只用到 cv2 + numpy；缺了别拦着其它功能，调用时再报错
@@ -909,44 +911,65 @@ def _apply_boss_ref(items: list[dict]) -> None:
         it["tier"] = _mob_tier(it["raw"], it["name"], it["boss"], it["hp"])
 
 
+_MEMO_LOCK = threading.Lock()
+_MOB_META_SLOCK = threading.Lock()     # mob_meta 首载单飞（并行导出防并发跑 nxmob）
+_MOB_META_MEMO: dict = {}
+
+
 def mob_meta(mobnx: Path) -> list[dict]:
-    """跑 nxmob info 拿每只怪的 boss/等级/血量 + link 目标 + 自身帧数（按 mtime 缓存）。"""
+    """跑 nxmob info 拿每只怪的 boss/等级/血量 + link 目标 + 自身帧数（按 mtime 缓存）。
+
+    YOLO 批量合成每个窗口都要查这张表，反复 json.loads 几千条纯属烧 CPU ——
+    磁盘缓存之上再加一层进程内 memo（key 含 mtime，换源自动失效）。"""
     cache = CACHE / f"mobinfo2_{int(mobnx.stat().st_mtime)}.json"
-    items: list[dict] | None = None
-    if cache.exists():
-        try:
-            items = json.loads(cache.read_text(encoding="utf-8"))
-        except Exception:
-            items = None
-    if items is None:
-        out = _run(["nxmob", "info"], _nx_dir(), timeout=300)
-        items = []
-        for row in csv.reader(out.splitlines()):
-            if len(row) < 6 or not row[0].isdigit():
-                continue
-            raw, name = row[0], row[1]
+    mkey = str(cache)
+    with _MEMO_LOCK:
+        if mkey in _MOB_META_MEMO:
+            return _MOB_META_MEMO[mkey]
+    # 单飞（2026-11-17 并行导出）：并发首载只跑一次 nxmob，其余线程等结果，
+    # 避免几个线程同时跑 nxmob / 同时写磁盘缓存
+    with _MOB_META_SLOCK:
+        with _MEMO_LOCK:
+            if mkey in _MOB_META_MEMO:
+                return _MOB_META_MEMO[mkey]
+        items: list[dict] | None = None
+        if cache.exists():
             try:
-                boss, lv, hp, exp = (int(x) for x in row[2:6])
-            except ValueError:
-                boss = lv = hp = exp = 0
-            link = row[6].strip().lstrip("0") if len(row) > 6 else ""
+                items = json.loads(cache.read_text(encoding="utf-8"))
+            except Exception:
+                items = None
+        if items is None:
+            out = _run(["nxmob", "info"], _nx_dir(), timeout=300)
+            items = []
+            for row in csv.reader(out.splitlines()):
+                if len(row) < 6 or not row[0].isdigit():
+                    continue
+                raw, name = row[0], row[1]
+                try:
+                    boss, lv, hp, exp = (int(x) for x in row[2:6])
+                except ValueError:
+                    boss = lv = hp = exp = 0
+                link = row[6].strip().lstrip("0") if len(row) > 6 else ""
+                try:
+                    frames = int(row[7]) if len(row) > 7 else 0
+                except ValueError:
+                    frames = 0
+                items.append({"raw": raw, "id": raw.lstrip("0"), "name": name,
+                              "boss": boss, "level": lv, "hp": hp, "exp": exp,
+                              "link": link, "frames": frames,
+                              "tier": _mob_tier(raw, name, boss, hp)})
             try:
-                frames = int(row[7]) if len(row) > 7 else 0
-            except ValueError:
-                frames = 0
-            items.append({"raw": raw, "id": raw.lstrip("0"), "name": name,
-                          "boss": boss, "level": lv, "hp": hp, "exp": exp,
-                          "link": link, "frames": frames,
-                          "tier": _mob_tier(raw, name, boss, hp)})
-        try:
-            cache.parent.mkdir(parents=True, exist_ok=True)
-            cache.write_text(json.dumps(items, ensure_ascii=False), encoding="utf-8")
-        except Exception:
-            pass
+                cache.parent.mkdir(parents=True, exist_ok=True)
+                cache.write_text(json.dumps(items, ensure_ascii=False), encoding="utf-8")
+            except Exception:
+                pass
     # 参照表回退放在缓存之后：缓存里存的是原始值，补丁每次都生效
     _apply_mob_stats(items)   # 服务端数值表（level/hp/exp/boss，最全）
     _apply_boss_ref(items)    # 表外的 boss 再按国际服参照表兜底
     items.sort(key=lambda x: int(x["id"]))
+    with _MEMO_LOCK:
+        _MOB_META_MEMO.clear()        # key 已含 mtime，只留最新一份就够
+        _MOB_META_MEMO[mkey] = items
     return items
 
 
@@ -2939,12 +2962,22 @@ def _mob_anchor(w: int, h: int, ox: int, oy: int,
     return ox, oy
 
 
+_ANIM_MEMO: OrderedDict = OrderedDict()
+
+
 def _mob_anim_frames(ws: Path, kind_id: str) -> dict:
     """一种怪的全部动画帧，按动作分组：{action: [(path, w, h, ox, oy), ...]}。
 
     每帧 PNG 都按自己的包围盒裁出，ox/oy 是该帧锚点（脚底基准）；
     stand/move/attack1/hit1/die1/jump/fly 等动作都在 manifest 里。没图返回 {}。
-    """
+    结果 LRU memo（YOLO 批量合成每个窗口每种怪都来查一遍，rglob+CSV 解析
+    一张图要重复上百次，2026-11-17 实测是导出最大热点之一）。"""
+    key = (str(ws), str(kind_id))
+    with _MEMO_LOCK:
+        hit = _ANIM_MEMO.get(key)
+        if hit is not None:
+            _ANIM_MEMO.move_to_end(key)
+            return hit
     raw = kind_id.lstrip("0") or "0"
     mobnx = _nx_dir() / "Mob.nx"
     if mobnx.exists():
@@ -2977,7 +3010,12 @@ def _mob_anim_frames(ws: Path, kind_id: str) -> dict:
             with Image.open(p) as im:
                 w, h = im.size
             anims.setdefault(name.split("_")[0], []).append((p, w, h, w // 2, _png_feet_oy(p, h)))
-    return _strip_noise_anims(anims)
+    anims = _strip_noise_anims(anims)
+    with _MEMO_LOCK:
+        _ANIM_MEMO[key] = anims
+        while len(_ANIM_MEMO) > 512:
+            _ANIM_MEMO.popitem(last=False)
+    return anims
 
 
 # 各动作的抽取权重：站/走/飞最常见，攻击次之，受击/死亡/跳跃偏少
@@ -3913,19 +3951,10 @@ def _composite_mobs(ws: Path, outdir: Path | None, mj: dict, base_png, seed: str
     minx, miny, bw, bh = R.map_bounds(mj)
     minx -= 40; miny -= 40; bw += 80; bh += 80
     s = 1.0                  # 渲染改成 1:1（真实尺寸），不再缩到 1600 宽
-    frames = {}          # kind -> {action: [(img, ox, oy), ...]}（含缩放）
+    frames = {}          # kind -> {action: [(img, ox, oy), ...]}（已解码，LRU 缓存）
     frames_flip = {}
     for k in sorted({str(l.get("id", "")).lstrip("0") for l in life}):
-        ka, kf = {}, {}
-        for act, frs in _mob_anim_frames(ws, k).items():
-            for pick, w, h, ox, oy in frs:
-                img = Image.open(pick).convert("RGBA")
-                if abs(s - 1.0) > 1e-3:
-                    img = img.resize((max(1, round(w * s)), max(1, round(h * s))))
-                    ox, oy = ox * s, oy * s
-                ka.setdefault(act, []).append((img, ox, oy))
-                kf.setdefault(act, []).append(
-                    (img.transpose(Image.FLIP_LEFT_RIGHT), img.width - ox, oy))
+        ka, kf = _mob_frame_pix(ws, k)
         if ka:
             frames[k] = ka
             frames_flip[k] = kf
