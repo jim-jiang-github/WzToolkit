@@ -1864,6 +1864,7 @@ async function loadLists() {
     }
     renderList();
     clsHintSync();     // 列表/大图库状态到位：把「共 N 张 / 是否就绪」刷新掉
+    if (MODE === "yolo") ylMapList();   // 刷新后直接落在 YOLO 页：数据到位后补刷列表/摘要
     return;
   }
   try {
@@ -1873,6 +1874,7 @@ async function loadLists() {
     MAP_LV = d.mob_lv || {};
   } catch (e) {}
   renderList();
+  if (MODE === "yolo") ylMapList();
 }
 
 /* 地图列表行的推荐等级徽标（Lv.x 或 Lv.x–y；等级来自图内自然刷怪怪的服务端数值） */
@@ -3134,6 +3136,7 @@ function setMode(m) {
   else btPause();
   if (m === "yolo") yoloOpen();
   if (m === "map") requestAnimationFrame(fitGameView);   // 回到地图：预览格按当前尺寸重新适配
+  try { localStorage.setItem("wz-mode-v1", m); } catch (e) {}   // 记住页签：刷新后回到原处
 }
 
 /* ---------------- 人物素材（角色）：选装 → 实时合成 → 导出 ---------------- */
@@ -4080,7 +4083,7 @@ function ylCfgLoad() {
 }
 
 function yoloOpen() {
-  if (!$("#yl-prog").hidden || $("#yl-img").src) yoloPoll();
+  yoloPoll();            // 无条件拉一次：刷新页面后导出进度/输出目录/预览图照样接上
   ylMapList();                                        // 左栏列表 + 计数行（和地图页同款）
   // 相机窗口编辑区：只在「当前地图」范围出现
   const canEdit = YL.scope === "cur";
@@ -4428,7 +4431,9 @@ $("#yl-stop").onclick = async () => {
   yoloPoll();
 };
 
-setMode("map");   // 初始态：地图（顺便填上左侧导轨下方的提示）
+setMode((function () {          // 初始态：恢复上次的页签（刷新后导出状态跟着回来）
+  try { return localStorage.getItem("wz-mode-v1") || "map"; } catch (e) { return "map"; }
+})());
 ylCfgLoad();      // 恢复上次的导出设置（⚙ 弹层）
 dataModeSync();   // 恢复上次的 数据模式（现代库/怀旧服）开关状态
 boot();</script>
