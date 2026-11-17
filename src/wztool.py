@@ -3951,8 +3951,40 @@ def c_dmg_export_to(set_id: str) -> dict:
     return {"dir": str(outdir), "count": len(files)}
 
 
+_FRAME_PIX: OrderedDict = OrderedDict()      # (ws, kind) -> (正向帧表, 镜像帧表)
+_FRAME_PIX_CAP = 40                          # 最多缓存 40 种怪的解码帧（LRU）
+
+
+def _mob_frame_pix(ws: Path, kind: str) -> tuple:
+    """一种怪的全部动画帧解码成 PIL（正向 + 左右镜像），LRU 缓存。
+
+    YOLO 批量合成里这层原来每窗口、每种怪都要重新 rglob + 解码几十张 PNG，
+    是导出最大的单一热点（2026-11-17 并行化前置优化）。帧是只读共享的，
+    alpha_composite 并发读同一张图安全。"""
+    from PIL import Image
+    key = (str(ws), str(kind))
+    with _MEMO_LOCK:
+        hit = _FRAME_PIX.get(key)
+        if hit is not None:
+            _FRAME_PIX.move_to_end(key)
+            return hit
+    ka: dict = {}
+    kf: dict = {}
+    for act, frs in _mob_anim_frames(ws, kind).items():
+        for pick, w, h, ox, oy in frs:
+            img = Image.open(pick).convert("RGBA")
+            ka.setdefault(act, []).append((img, ox, oy))
+            kf.setdefault(act, []).append(
+                (img.transpose(Image.FLIP_LEFT_RIGHT), img.width - ox, oy))
+    with _MEMO_LOCK:
+        _FRAME_PIX[key] = (ka, kf)
+        while len(_FRAME_PIX) > _FRAME_PIX_CAP:
+            _FRAME_PIX.popitem(last=False)
+    return ka, kf
+
+
 def _composite_mobs(ws: Path, outdir: Path | None, mj: dict, base_png, seed: str,
-                   density: int = 1, no_bg: bool = False):
+                    density: int = 1, no_bg: bool = False):
     """把这张图的怪随机贴到地面上，产出 preview_mobs.png（脚底落在 foothold 地面）。
 
     base_png 可以是路径，也可以直接是 PIL Image（YOLO 训练集批量合成用：
