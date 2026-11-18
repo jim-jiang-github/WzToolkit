@@ -819,9 +819,9 @@
             <div class="optgrp">每布局最多窗口（0 = 不限）</div>
             <input type="text" id="yl-cfg-maxv" value="32" style="width:72px;min-width:0"
                    title="沿地面每 120px 一个站位点、视窗 1366px，相邻窗口重叠约 91%——封顶 32 几乎不损失信息，整库体积/耗时才可控">
-            <div class="optgrp">并发线程（同时合成几张地图，1-16）</div>
+            <div class="optgrp">并发线程（实测 2-4 最快，1-16）</div>
             <input type="text" id="yl-cfg-workers" value="3" style="width:72px;min-width:0"
-                   title="多线程并发导出：每线程独立走一张图的「导出→合成怪/掉落/玩家→落盘标注」。随机坐标全部按 seed 决定，并行结果和单线程一致。上限 16：超过 CPU 核数没有收益，且每线程持一张整图底图（大图几百 MB~1GB），线程太多会爆内存；导出时浏览地图可能变卡">
+                   title="多线程并发导出：每线程独立走一张图的「导出→合成怪/掉落/玩家→落盘标注」。随机坐标全部按 seed 决定，并行结果和单线程一致。⚠ 实测：PIL 合成/坐标计算大部分不释放 GIL，2 线程约 1.6x 就是上限；8/16 线程因 GIL 排队 + 内存带宽争用反而降到 1.3x，并不比 2-4 快。设 2-4 最划算，线程越多越吃内存（每线程一张整图底图），导出时浏览地图可能变卡">
             <div class="optgrp">窗口分辨率</div>
             <select id="yl-cfg-size" style="width:140px"
                     title="导出窗口分辨率：1366×768 = 客户端画面；736×736 宽高都是 32 倍数（YOLO imgsz 步距要求），训练时 imgsz=所选分辨率、零缩放">
