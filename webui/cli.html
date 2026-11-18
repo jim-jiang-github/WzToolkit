@@ -4048,6 +4048,12 @@ const YLCFG = { lay: 2, maxv: 32, size: "1366x768", workers: 3,
                 mob: true, boss: true, drop: true, player: true };
 const YLCFG_KEY = "wz-yl-cfg-v1";
 
+/* 所选分辨率的 [宽, 高]（如 "736x736" → [736, 736]） */
+function ylSizeWH() {
+  const [w, h] = (YLCFG.size || "1366x768").split("x").map(Number);
+  return [w || 1366, h || 768];
+}
+
 function ylCfgSum() {
   const n = yoloAllMobMaps().length;
   const cls = [["mob", "怪"], ["boss", "BOSS"], ["drop", "掉落"], ["player", "玩家"]]
@@ -4060,6 +4066,7 @@ function ylCfgSum() {
 }
 
 function ylCfgSave() {
+  const prevSize = YLCFG.size;
   YLCFG.lay = Math.max(1, Math.min(8, parseInt($("#yl-cfg-lay").value, 10) || 2));
   YLCFG.maxv = Math.max(0, Math.min(64, parseInt($("#yl-cfg-maxv").value, 10) || 0));
   YLCFG.workers = Math.max(1, Math.min(8, parseInt($("#yl-cfg-workers").value, 10) || 3));
@@ -4072,6 +4079,9 @@ function ylCfgSave() {
   try { localStorage.setItem(YLCFG_KEY, JSON.stringify(YLCFG)); } catch (e) {}
   ylCfgSum();
   ylRender();
+  // 分辨率变了 → 已采样的窗口尺寸全作废，重新按新尺寸采一遍（右侧预览随之变）
+  if (prevSize !== YLCFG.size && !$("#yl-man").hidden && mapRef && !YL.loading)
+    yoloResample();
 }
 
 function ylCfgLoad() {
@@ -4172,7 +4182,8 @@ async function yoloResample() {
   YL.loading = true;
   $("#yl-wins").textContent = "采样中…（首次要先渲染整图）";
   try {
-    const d = await api(`/api/yolo/windows?id=${id}&cls=${CLSMODE ? 1 : 0}`);
+    const d = await api(`/api/yolo/windows?id=${id}&cls=${CLSMODE ? 1 : 0}`
+                        + `&size=${encodeURIComponent(YLCFG.size)}`);
     YL.mapid = id;
     YL.win = d.views.map((v) => v.slice());
     YL.pp = d.pps || [];
@@ -4305,7 +4316,8 @@ $("#yl-mapimg").addEventListener("mousedown", (e) => {
   const k = YL.iw / rect.width;
   let w = YL.win[YL.sel];
   if (!w) {                             // 没选中：以点击处为中心新开一个
-    const b = YL.win[0] || [0, 0, 1366, 768];
+    const [DW, DH] = ylSizeWH();
+    const b = YL.win[0] || [0, 0, DW, DH];
     w = b.slice();
     YL.win.push(w);
   }
@@ -4321,7 +4333,8 @@ $("#yl-reroll").onclick = ylCompositeLoad;   // 🎲 换一批：新 seed 重合
 $("#yl-q").oninput = ylMapList;
 $("#yl-addwin").onclick = () => {
   if (!YL.iw) return;
-  const w = (YL.win[YL.sel] || YL.win[0] || [0, 0, 1366, 768]).slice();
+  const [DW2, DH2] = ylSizeWH();
+  const w = (YL.win[YL.sel] || YL.win[0] || [0, 0, DW2, DH2]).slice();
   w[0] = Math.max(0, Math.min(w[0] + 40, YL.iw - w[2]));
   w[1] = Math.max(0, Math.min(w[1] + 24, YL.ih - w[3]));
   YL.win.push(w);
