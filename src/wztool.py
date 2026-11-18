@@ -5844,7 +5844,7 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
     run = runs / time.strftime("%Y%m%d-%H%M%S")
     d_tr, d_va = run / "images" / "train", run / "images" / "val"
     l_tr, l_va = run / "labels" / "train", run / "labels" / "val"
-    workers = max(1, min(8, int(workers)))
+    workers = max(1, min(16, int(workers)))
     ann = None
     try:
         ws = _need_ws()
@@ -6148,7 +6148,7 @@ def c_yolo_export(body: dict) -> dict:
     max_views = max(0, min(64, int(_mv))) if _mv not in (None, "") else 32
     # 并发线程数（2026-11-17 加）：同时合成几张地图。随机坐标由 seed 决定不受
     # 并发影响；线程多主要吃内存（每线程一张整图底图 + 纹理库）
-    workers = max(1, min(8, int(body.get("workers") or 3)))
+    workers = max(1, min(16, int(body.get("workers") or 3)))
     _ystop.clear()
     with _ylock:
         _yjob.update(running=True, error="", stage="启动", done=0,

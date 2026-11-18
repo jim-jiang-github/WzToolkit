@@ -819,9 +819,9 @@
             <div class="optgrp">每布局最多窗口（0 = 不限）</div>
             <input type="text" id="yl-cfg-maxv" value="32" style="width:72px;min-width:0"
                    title="沿地面每 120px 一个站位点、视窗 1366px，相邻窗口重叠约 91%——封顶 32 几乎不损失信息，整库体积/耗时才可控">
-            <div class="optgrp">并发线程（同时合成几张地图，1-8）</div>
+            <div class="optgrp">并发线程（同时合成几张地图，1-16）</div>
             <input type="text" id="yl-cfg-workers" value="3" style="width:72px;min-width:0"
-                   title="多线程并发导出：每线程独立走一张图的「导出→合成怪/掉落/玩家→落盘标注」。随机坐标全部按 seed 决定，并行结果和单线程一致；线程越多越快也越吃内存（每线程一张整图底图），导出时浏览地图可能变卡">
+                   title="多线程并发导出：每线程独立走一张图的「导出→合成怪/掉落/玩家→落盘标注」。随机坐标全部按 seed 决定，并行结果和单线程一致。上限 16：超过 CPU 核数没有收益，且每线程持一张整图底图（大图几百 MB~1GB），线程太多会爆内存；导出时浏览地图可能变卡">
             <div class="optgrp">窗口分辨率</div>
             <select id="yl-cfg-size" style="width:140px"
                     title="导出窗口分辨率：1366×768 = 客户端画面；736×736 宽高都是 32 倍数（YOLO imgsz 步距要求），训练时 imgsz=所选分辨率、零缩放">
@@ -4069,7 +4069,7 @@ function ylCfgSave() {
   const prevSize = YLCFG.size;
   YLCFG.lay = Math.max(1, Math.min(8, parseInt($("#yl-cfg-lay").value, 10) || 2));
   YLCFG.maxv = Math.max(0, Math.min(64, parseInt($("#yl-cfg-maxv").value, 10) || 0));
-  YLCFG.workers = Math.max(1, Math.min(8, parseInt($("#yl-cfg-workers").value, 10) || 3));
+  YLCFG.workers = Math.max(1, Math.min(16, parseInt($("#yl-cfg-workers").value, 10) || 3));
   YLCFG.size = $("#yl-cfg-size").value || "1366x768";
   for (const k of ["mob", "boss", "drop", "player"])
     YLCFG[k] = $("#yl-cfg-" + k).checked;
