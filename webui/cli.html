@@ -402,8 +402,9 @@
                      flex-wrap: wrap; background: var(--panel);
                      border-bottom: 1px solid var(--line); }
   #chardex .cd-bar input[type=text] { min-width: 200px; padding: 5px 10px; }
+  /* 右半边一分为二：角色动画预览 + 外观池列表（各占一半） */
   #chardex .cd-body { flex: 1; min-height: 0; display: grid;
-                      grid-template-columns: 340px 1fr; gap: 10px; padding: 8px 10px; }
+                      grid-template-columns: 340px 1fr 1fr; gap: 10px; padding: 8px 10px; }
   #chardex .cd-side { display: flex; flex-direction: column; gap: 8px; min-height: 0; }
   #chardex .cd-slots { display: flex; flex-wrap: wrap; gap: 4px; }
   #chardex .cd-slots button { font-size: 12px; padding: 3px 9px; }
@@ -432,6 +433,24 @@
   #chardex .cd-stage img { position: absolute; left: 0; top: 0; image-rendering: pixelated; }
   #chardex .cd-foot { padding: 8px 10px; border-top: 1px solid var(--line); }
   #chardex .cd-look { font: 12px Consolas, monospace; color: var(--mut); }
+  /* 外观池：右侧半栏 —— 缩略图网格，手动加入的条目用主色描边区分 */
+  #chardex .cd-pool { display: flex; flex-direction: column; min-height: 0;
+                      border: 1px solid var(--line); border-radius: 8px;
+                      background: #0b0f14; overflow: hidden; }
+  #chardex .cd-pool-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+                           padding: 8px 10px; border-bottom: 1px solid var(--line); }
+  #chardex .cd-pool-grid { flex: 1; min-height: 0; overflow: auto; padding: 8px;
+                           display: grid; grid-template-columns: repeat(auto-fill, minmax(66px, 1fr));
+                           gap: 6px; align-content: start; }
+  #chardex .cd-pool-grid .pp { display: flex; flex-direction: column; align-items: center;
+                               gap: 2px; padding: 4px 2px; min-width: 0;
+                               border: 1px solid #1c2128; border-radius: 6px;
+                               background: repeating-conic-gradient(#1c2128 0 25%, #10151b 0 50%) 0 0 / 16px 16px; }
+  #chardex .cd-pool-grid .pp.manual { border-color: var(--acc); }
+  #chardex .cd-pool-grid img { width: 52px; height: 52px; object-fit: contain;
+                               image-rendering: pixelated; }
+  #chardex .cd-pool-grid .nm { font-size: 11px; color: var(--mut); max-width: 100%;
+                               overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   /* 游戏窗口：CSS 固定 1366×768（= 客户端画面 = 导出尺寸）。DPI 由浏览器自然处理：
      系统 125% 缩放时它在屏幕上的物理大小 = 1366×1.25，和真实客户端窗口完全一致。
      里面的地图是"画布"，按住拖动平移（不缩放）；小地图 HUD 贴在窗口上，所以不动。 */
@@ -735,6 +754,17 @@
             <div class="muted" id="cd-out" style="margin-top:4px"></div>
           </div>
         </div>
+        <!-- 外观池：YOLO 导出的随机玩家从这里挑；左边选装可追加进来 -->
+        <div class="cd-pool">
+          <div class="cd-pool-head">
+            <span class="muted">外观池（YOLO 导出用）</span>
+            <span class="muted" id="cd-pp-count"></span>
+            <span style="flex:1"></span>
+            <button class="primary mini" id="cd-pp-add"
+                    title="把左边当前这套选装渲染 stand1 后追加进 .cache/player-pool；手动加入的条目主色描边，导出时会和自动预渲染的一起被随机挑中">＋ 加入当前选装</button>
+          </div>
+          <div class="cd-pool-grid" id="cd-pp-grid"></div>
+        </div>
       </div>
     </div>
 
@@ -819,9 +849,9 @@
             <div class="optgrp">每布局最多窗口（0 = 不限）</div>
             <input type="text" id="yl-cfg-maxv" value="32" style="width:72px;min-width:0"
                    title="沿地面每 120px 一个站位点、视窗 1366px，相邻窗口重叠约 91%——封顶 32 几乎不损失信息，整库体积/耗时才可控">
-            <div class="optgrp">并发线程（实测 2-4 最快，最大 4）</div>
-            <input type="text" id="yl-cfg-workers" value="3" style="width:72px;min-width:0"
-                   title="多线程并发导出：每线程独立走一张图的「导出→合成怪/掉落/玩家→落盘标注」。随机坐标全部按 seed 决定，并行结果和单线程一致。⚠ 实测：PIL 合成/坐标计算大部分不释放 GIL，2 线程约 1.6x 就是上限；8/16 线程因 GIL 排队 + 内存带宽争用反而降到 1.3x。2026-11-18 起上限收到 4（每线程持一张整图底图，太多会爆内存且浏览地图变卡）">
+            <div class="optgrp">并发线程（实测 4 最快，默认 4，上限 16）</div>
+            <input type="text" id="yl-cfg-workers" value="4" style="width:72px;min-width:0"
+                   title="多线程并发导出：每线程独立走一张图的「导出→合成怪/掉落/玩家→落盘标注」。随机坐标全部按 seed 决定，并行结果和单线程一致。2026-11-18 端到端实测（24 图 × 144 张，外观池模式）：1 线程 1.00x / 2 线程 1.46x / 4 线程 1.72x / 8 线程 1.73x（交替复测反而比 4 慢约 6%）/ 16 线程 1.07x。⚠ 16 线程因 GIL 排队 + 内存带宽争用 + 每线程持一张整图底图，几乎退回单线程速度，别拉满；默认 4 即可。">
             <div class="optgrp">窗口分辨率</div>
             <select id="yl-cfg-size" style="width:140px"
                     title="导出窗口分辨率：1366×768 = 客户端画面；736×736 宽高都是 32 倍数（YOLO imgsz 步距要求），训练时 imgsz=所选分辨率、零缩放">
@@ -1650,7 +1680,7 @@ async function scan() {
             <td></td></tr>` : "";
       // 玩家外观池：YOLO 导出每窗口读现成 PNG，没建会慢几十倍
       const ppRow = pp ? `
-        <tr><td>玩家外观池（预渲染 ${pp.target || 128} 套随机外观，YOLO 导出加速用）</td>
+        <tr><td>玩家外观池（预渲染 ${pp.target || 500} 套随机外观，YOLO 导出加速用）</td>
             <td>${pp.ready ? `<span class="ok">已建好（${pp.count} 套）</span>`
                 : (pp.building ? '<span class="ok">构建中…</span>'
                 : (pp.available === false ? '<span class="miss">缺 Character.nx，先转换人物素材</span>'
@@ -3170,6 +3200,7 @@ const CH = { spec: { ...CH_DEF }, slot: "hair", parts: {}, data: null, act: "sta
 
 function chOpen() {
   $("#cd-out").textContent = "";
+  chPoolLoad();                         // 每次切回来刷新（刚加入/刚补建都能看到）
   if (CH.data) { chPlay(); return; }   // 已合成过：切回来直接续播，不重复请求
   chSlots(); chActs(); chList(); chRender();
 }
@@ -3322,6 +3353,50 @@ $$("#cd-zoom .flt").forEach((b) => b.onclick = () => {
   CH.zoom = +b.dataset.z;
   chPlay();
 });
+
+/* ---- 外观池：列出池里所有外观（缩略图走 /preview/player-pool/…） ---- */
+async function chPoolLoad() {
+  const grid = $("#cd-pp-grid");
+  try {
+    const d = await api("/api/ppool/list");
+    const items = d.items || [];
+    $("#cd-pp-count").textContent = `${items.length} 套${d.ready ? "" : "（未建满）"}`;
+    if (!items.length) {
+      grid.innerHTML = `<span class="muted" style="grid-column:1/-1;padding:10px;display:block">`
+        + `外观池还没建：点数据源面板「⬇ 转换缺失数据」自动建 ${(d.state && d.state.target) || 500} 套，`
+        + `或点右上角把当前这套选装加进来。</span>`;
+      return;
+    }
+    grid.innerHTML = items.map((it) => `
+      <div class="pp ${it.manual ? "manual" : ""}"
+           title="${it.name}${it.manual ? "（手动加入）" : ""} · ${it.n} 帧">
+        <img loading="lazy" src="${it.url}" alt="" onerror="this.style.visibility='hidden'">
+        <span class="nm">${it.name}</span>
+      </div>`).join("");
+  } catch (e) {
+    grid.innerHTML = `<span class="miss" style="grid-column:1/-1;padding:10px;display:block">`
+      + `读取外观池失败：${e.message}</span>`;
+  }
+}
+
+$("#cd-pp-add").onclick = async (e) => {
+  const btn = e.currentTarget;
+  btn.disabled = true; btn.textContent = "加入中…";
+  try {
+    const d = await api("/api/ppool/add", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ spec: { ...CH.spec } }),
+    });
+    $("#cd-out").textContent = d.added
+      ? `✅ 已加入外观池（${d.name}，现共 ${d.count} 套）${d.hint || ""}`
+      : `ℹ ${d.message || "这套选装已在池里"}`;
+    await chPoolLoad();
+  } catch (e2) {
+    $("#cd-out").textContent = "加入失败：" + e2.message;
+  } finally {
+    btn.disabled = false; btn.textContent = "＋ 加入当前选装";
+  }
+};
 
 async function mobIcon(kindId) {
   if (!MOBICON[kindId]) {
@@ -4061,7 +4136,7 @@ function yoloAllMobMaps() {
 }
 
 /* ---- 导出设置（⚙ 弹层）：全量导出的参数，改完即存 localStorage ---- */
-const YLCFG = { lay: 2, maxv: 32, size: "1366x768", workers: 3, zip: true, awake: true,
+const YLCFG = { lay: 2, maxv: 32, size: "1366x768", workers: 4, zip: true, awake: true,
                 mob: true, boss: true, drop: true, player: true };
 const YLCFG_KEY = "wz-yl-cfg-v1";
 
@@ -4088,7 +4163,7 @@ function ylCfgSave() {
   const prevSize = YLCFG.size;
   YLCFG.lay = Math.max(1, Math.min(8, parseInt($("#yl-cfg-lay").value, 10) || 2));
   YLCFG.maxv = Math.max(0, Math.min(64, parseInt($("#yl-cfg-maxv").value, 10) || 0));
-  YLCFG.workers = Math.max(1, Math.min(4, parseInt($("#yl-cfg-workers").value, 10) || 3));
+  YLCFG.workers = Math.max(1, Math.min(16, parseInt($("#yl-cfg-workers").value, 10) || 4));
   YLCFG.size = $("#yl-cfg-size").value || "1366x768";
   for (const k of ["mob", "boss", "drop", "player"])
     YLCFG[k] = $("#yl-cfg-" + k).checked;
@@ -4111,7 +4186,7 @@ function ylCfgLoad() {
     for (const k of Object.keys(YLCFG)) if (k in s) YLCFG[k] = s[k];
   } catch (e) {}
   // 旧配置可能存了 >4 的线程数（上限已收到 4）→ 钳制，避免输入框显示越界值
-  YLCFG.workers = Math.max(1, Math.min(4, parseInt(YLCFG.workers, 10) || 3));
+  YLCFG.workers = Math.max(1, Math.min(16, parseInt(YLCFG.workers, 10) || 4));
   $("#yl-cfg-lay").value = YLCFG.lay;
   $("#yl-cfg-maxv").value = YLCFG.maxv;
   $("#yl-cfg-workers").value = YLCFG.workers;
