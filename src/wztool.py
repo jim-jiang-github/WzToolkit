@@ -5325,6 +5325,7 @@ def c_clear_cache() -> dict:
 YOLO_CLASSES = ["mob", "boss", "drop", "player"]
 _yjob: dict = {"running": False, "error": "", "stage": "", "done": 0, "total": 0,
                "log": [], "out": "", "url": "", "images": 0, "maps": 0, "total_maps": 0,
+               "keepawake": "off", "inflight": {},
                "boxes": {k: 0 for k in YOLO_CLASSES}, "failed": []}
 _ylock = threading.Lock()
 _ystop = threading.Event()
@@ -5361,6 +5362,68 @@ def _yolo_zip_add(zpath: Path, paths: list, base: Path) -> int:
                 except Exception:                  # noqa: BLE001
                     pass
         return len(new)
+
+
+# ---------- 导出期间阻止系统休眠（Windows SetThreadExecutionState） ----------
+# 全量导出挂机几小时：Windows 空闲计时器一到就睡眠，所有渲染线程被冻结，回来一看
+# 进度没动过。ES_CONTINUOUS | ES_SYSTEM_REQUIRED 会持续重置「系统空闲计时器」，
+# 阻止自动睡眠/自动休眠（屏幕仍可按电源策略关闭，不额外耗电）。
+# 坑：ES_CONTINUOUS 状态记在**调用线程**上，必须由同一线程清除；所以专门起一条
+# 常驻线程持有它，导出结束用 Event 唤醒它自己复位。线程随进程退出也会自动释放。
+_ES_CONTINUOUS = 0x80000000
+_ES_SYSTEM_REQUIRED = 0x00000001
+_pwr_stop = threading.Event()
+_pwr_thread: threading.Thread | None = None
+_pwr_lock = threading.Lock()
+_pwr_state = {"active": False, "error": ""}
+
+
+def _pwr_set(flags: int) -> bool:
+    try:
+        import ctypes
+        fn = ctypes.windll.kernel32.SetThreadExecutionState
+        fn.argtypes = [ctypes.c_uint]
+        fn.restype = ctypes.c_uint
+        return bool(fn(ctypes.c_uint(flags).value))
+    except Exception as e:                         # noqa: BLE001
+        _pwr_state["error"] = f"防休眠不可用：{e}"
+        return False
+
+
+def _pwr_worker() -> None:
+    """持有防休眠状态的专用线程：设置与复位都在本线程，退出即自动释放。"""
+    _pwr_state["error"] = ""
+    if not _pwr_set(_ES_CONTINUOUS | _ES_SYSTEM_REQUIRED):
+        if not _pwr_state["error"]:
+            _pwr_state["error"] = "系统拒绝设置防休眠状态（API 返回 0）"
+    _pwr_stop.wait()                               # 整个导出期间挂在这里
+    _pwr_set(_ES_CONTINUOUS)                       # 恢复系统默认空闲/休眠策略
+    with _pwr_lock:
+        _pwr_state["active"] = False
+
+
+def _pwr_begin() -> dict:
+    """导出开始：起专用线程持有防休眠状态，返回 {ok, error}。"""
+    global _pwr_thread
+    if sys.platform != "win32":
+        return {"ok": False, "error": "非 Windows 平台"}
+    old = _pwr_thread
+    if old is not None and old.is_alive():          # 上一轮残留线程先让它复位退出
+        _pwr_stop.set()
+        old.join(timeout=1.0)
+    with _pwr_lock:
+        _pwr_stop.clear()
+        _pwr_state.update(active=True, error="")
+        t = threading.Thread(target=_pwr_worker, name="yolo-keepawake", daemon=True)
+        t.start()
+        _pwr_thread = t
+    t.join(timeout=0.2)                            # 等 API 调用完，好读到失败原因
+    return {"ok": not _pwr_state["error"], "error": _pwr_state["error"]}
+
+
+def _pwr_end() -> None:
+    """导出结束（完成/停止/异常）：复位电源策略。幂等，没开过也是空转。"""
+    _pwr_stop.set()
 
 
 def _yolo_log(msg: str) -> None:
@@ -5863,7 +5926,7 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
               val_pct: int, flags: dict, out_root: Path,
               windows: dict | None = None, cover: bool = False,
               max_views: int = 0, li_off: int = 0, workers: int = 3,
-              auto_zip: bool = False) -> None:
+              auto_zip: bool = False, keepawake: bool = True) -> None:
     # li_off：布局序号偏移（补导第 N 套布局时用，seed 也随之错开不重复）
     # workers：并发线程数（2026-11-17 加）。**地图级并行**：每张图一条线程独立
     # 走「导出 → 逐布局/逐窗口合成（怪/掉落/玩家随机坐标）→ 落盘 + 标注」。
@@ -5882,6 +5945,16 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
     workers = max(1, min(16, int(workers)))
     ann = None
     try:
+        # 防休眠必须放在 try 内：这样连「准备阶段就抛异常」也会被 finally 复位，
+        # 绝不会把「系统永不睡眠」的状态残留在服务进程里
+        pwr = _pwr_begin() if keepawake else {"ok": False, "error": ""}
+        with _ylock:
+            _yjob["keepawake"] = "on" if pwr["ok"] else "off"
+        if keepawake:
+            if pwr["ok"]:
+                _yolo_log("导出期间已阻止系统自动睡眠/休眠，结束时自动恢复")
+            else:
+                _yolo_log(f"⚠ 防休眠未生效：{pwr['error']}（导出不受影响，别让系统自己睡了）")
         ws = _need_ws()
         R = _render_mod()
         tiers = _yolo_tiers()
@@ -6160,6 +6233,17 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
         with _ylock:
             _yjob.update(running=False, error=str(e), stage="失败")
         _yolo_log(f"失败：{e}")
+    finally:
+        # 完成 / 停止 / 异常 / 进程被杀 都会走到这里（进程被杀时线程退出，系统
+        # 自动释放 ES_CONTINUOUS）；绝不能让防休眠状态残留到导出结束之后
+        if keepawake:
+            _pwr_end()
+            with _ylock:
+                _yjob["keepawake"] = "off"
+            try:
+                _yolo_log("导出结束，已恢复系统默认电源/休眠策略")
+            except Exception:                      # noqa: BLE001
+                pass
 
 
 def c_yolo_status() -> dict:
@@ -6240,20 +6324,24 @@ def c_yolo_export(body: dict) -> dict:
     # 边导出边打包（2026-11-18）：每张图落盘即追加进 .exports/yolo/<轮次>.zip，
     # 导出结束 ZIP 已经就绪，省掉事后全量压缩那一趟
     auto_zip = bool(body.get("auto_zip"))
+    # 阻止系统休眠（2026-11-18）：挂机几小时的导出最怕空闲睡眠把线程全冻住。
+    # 默认开；老前端不传这个字段也能生效（False 才关）
+    keepawake = bool(body.get("keepawake", True))
     _ystop.clear()
     with _ylock:
         _yjob.update(running=True, error="", stage="启动", done=0,
                      total=0, log=[], out="", url="", zip="", zipped=0,
-                     pct=0.0, inflight={},
+                     pct=0.0, inflight={}, keepawake="off",
                      images=0, maps=0, total_maps=len(maps),
                      boxes={k: 0 for k in YOLO_CLASSES},
                      failed=[])
     threading.Thread(target=_yolo_run,
                      args=(maps, mode, layouts, sizes, val_pct, flags,
                            EXPORTS / "yolo", windows, cover, max_views,
-                           0, workers, auto_zip),
+                           0, workers, auto_zip, keepawake),
                      daemon=True).start()
     return {"started": True, "maps": len(maps), "auto_zip": auto_zip,
+            "keepawake": keepawake,
             "total": 0, "layouts": layouts, "sizes": sizes, "workers": workers}
 
 

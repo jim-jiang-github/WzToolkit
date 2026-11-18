@@ -834,6 +834,7 @@
             <label><input type="checkbox" id="yl-cfg-drop" checked> 掉落</label>
             <label><input type="checkbox" id="yl-cfg-player" checked> 玩家</label>
             <label title="边导出边打包：每张图落盘后立刻追加进 .exports/yolo/&lt;轮次&gt;.zip（JPEG 已压缩，只归档不再压）。导出结束 ZIP 直接可用；中途停止/崩溃，已入包的部分仍可正常解压"><input type="checkbox" id="yl-cfg-zip" checked> 边导出边打包 ZIP</label>
+            <label title="导出期间调用 Windows 电源管理 API 持续重置空闲计时器，防止系统自动睡眠/休眠把整轮导出冻住；导出完成或点停止后自动恢复默认策略。只挡『空闲自动睡眠』：手动点睡眠、合上笔记本盖子、电池耗尽仍会睡。屏幕照常可以按电源策略关闭"><input type="checkbox" id="yl-cfg-awake" checked> 导出时阻止系统休眠</label>
             <div class="muted" style="font-size:11.5px;margin-top:8px;border-top:1px solid var(--line);padding-top:7px">
               全部进训练集（不留验证集）；改完直接关掉，设置会记住。
             </div>
@@ -844,7 +845,7 @@
       <div class="detail yl-right">
             <div class="muted" id="yl-cfgsum" style="margin-bottom:6px"></div>
             <div class="progbox" id="yl-prog" hidden>
-              <div class="prog-head"><b id="yl-stage">准备中…</b><span class="muted" id="yl-pct"></span></div>
+              <div class="prog-head"><b id="yl-stage">准备中…</b><span class="muted" id="yl-awake" style="margin-right:auto;font-size:11.5px" title="导出期间已接管系统空闲计时器，系统不会自动睡眠/休眠；导出结束自动恢复"></span><span class="muted" id="yl-pct"></span></div>
               <div class="prog-bar"><i id="yl-fill"></i></div>
               <div class="prog-sub muted" id="yl-sub"></div>
             </div>
@@ -4045,7 +4046,7 @@ function yoloAllMobMaps() {
 }
 
 /* ---- 导出设置（⚙ 弹层）：全量导出的参数，改完即存 localStorage ---- */
-const YLCFG = { lay: 2, maxv: 32, size: "1366x768", workers: 3, zip: true,
+const YLCFG = { lay: 2, maxv: 32, size: "1366x768", workers: 3, zip: true, awake: true,
                 mob: true, boss: true, drop: true, player: true };
 const YLCFG_KEY = "wz-yl-cfg-v1";
 
@@ -4064,7 +4065,8 @@ function ylCfgSum() {
     + ` · 随机布局 ${YLCFG.lay} · 每布局 ${YLCFG.maxv || "不限"} 窗 · ${YLCFG.size}`
     + ` · ${YLCFG.workers} 线程并发`
     + ` · 类别：${cls.join(" / ") || "无"} · 全部进 train`
-    + (YLCFG.zip ? " · 边导出边打包 ZIP" : "");
+    + (YLCFG.zip ? " · 边导出边打包 ZIP" : "")
+    + (YLCFG.awake ? " · 防休眠" : "");
 }
 
 function ylCfgSave() {
@@ -4076,6 +4078,7 @@ function ylCfgSave() {
   for (const k of ["mob", "boss", "drop", "player"])
     YLCFG[k] = $("#yl-cfg-" + k).checked;
   YLCFG.zip = $("#yl-cfg-zip").checked;
+  YLCFG.awake = $("#yl-cfg-awake").checked;
   $("#yl-cfg-lay").value = YLCFG.lay;
   $("#yl-cfg-maxv").value = YLCFG.maxv;
   $("#yl-cfg-workers").value = YLCFG.workers;
@@ -4104,6 +4107,7 @@ function ylCfgLoad() {
   for (const k of ["mob", "boss", "drop", "player"])
     $("#yl-cfg-" + k).checked = YLCFG[k];
   $("#yl-cfg-zip").checked = YLCFG.zip;
+  $("#yl-cfg-awake").checked = YLCFG.awake;
   ylCfgSum();
 }
 
@@ -4380,6 +4384,7 @@ async function yoloPoll() {
   try { d = await api("/api/yolo/status"); } catch (e) { return; }
   $("#yl-stop").hidden = !d.running;
   $("#yl-start").disabled = !!d.running;
+  $("#yl-awake").textContent = (d.running && d.keepawake === "on") ? "· ☾ 防休眠中" : "";
   if (d.running || d.total || d.images) {
     $("#yl-prog").hidden = false;
     $("#yl-stage").textContent = d.error ? "出错"
@@ -4429,7 +4434,7 @@ async function yoloStart() {
     const body = {
       maps, cls: CLSMODE,
       layouts: YLCFG.lay, size: YLCFG.size, max_views: YLCFG.maxv,
-      workers: YLCFG.workers, auto_zip: YLCFG.zip,
+      workers: YLCFG.workers, auto_zip: YLCFG.zip, keepawake: YLCFG.awake,
       mob: YLCFG.mob, boss: YLCFG.boss, drop: YLCFG.drop, player: YLCFG.player,
     };
     // 当前地图手动精调过窗口 → 这张图按你摆的位置导，其余图自动采样
@@ -4452,7 +4457,7 @@ $("#yl-cfg-btn").onclick = (e) => {
   if (!pop.hidden) ylCfgLoad();          // 每次打开回填当前设置
 };
 for (const id of ["yl-cfg-lay", "yl-cfg-maxv", "yl-cfg-workers", "yl-cfg-size", "yl-cfg-mob",
-                  "yl-cfg-boss", "yl-cfg-drop", "yl-cfg-player", "yl-cfg-zip"]) {
+                  "yl-cfg-boss", "yl-cfg-drop", "yl-cfg-player", "yl-cfg-zip", "yl-cfg-awake"]) {
   const el = $("#" + id);
   el.onchange = ylCfgSave;
   if (el.type === "text") el.onblur = ylCfgSave;
