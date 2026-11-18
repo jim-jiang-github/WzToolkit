@@ -6117,7 +6117,8 @@ def c_yolo_export(body: dict) -> dict:
         W, H = VIEW_W, VIEW_H
     sizes = [(W, H)]
     if body.get("random_size"):
-        sizes = [(1024, 768), (1366, 768), (1280, 720), (1920, 1080)]
+        # 可选分辨率：1366×768 客户端画面 / 736×736（宽高都是 32 倍数，imgsz 零缩放）
+        sizes = [(1366, 768), (736, 736)]
     flags = {k: bool(body.get(k, True)) for k in ("mob", "boss", "drop", "player")}
     if not any(flags.values()):
         raise CliError("至少选一个类别", 2)
