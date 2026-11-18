@@ -833,6 +833,7 @@
             <label><input type="checkbox" id="yl-cfg-boss" checked> BOSS</label>
             <label><input type="checkbox" id="yl-cfg-drop" checked> 掉落</label>
             <label><input type="checkbox" id="yl-cfg-player" checked> 玩家</label>
+            <label title="边导出边打包：每张图落盘后立刻追加进 .exports/yolo/&lt;轮次&gt;.zip（JPEG 已压缩，只归档不再压）。导出结束 ZIP 直接可用；中途停止/崩溃，已入包的部分仍可正常解压"><input type="checkbox" id="yl-cfg-zip" checked> 边导出边打包 ZIP</label>
             <div class="muted" style="font-size:11.5px;margin-top:8px;border-top:1px solid var(--line);padding-top:7px">
               全部进训练集（不留验证集）；改完直接关掉，设置会记住。
             </div>
@@ -4044,7 +4045,7 @@ function yoloAllMobMaps() {
 }
 
 /* ---- 导出设置（⚙ 弹层）：全量导出的参数，改完即存 localStorage ---- */
-const YLCFG = { lay: 2, maxv: 32, size: "1366x768", workers: 3,
+const YLCFG = { lay: 2, maxv: 32, size: "1366x768", workers: 3, zip: true,
                 mob: true, boss: true, drop: true, player: true };
 const YLCFG_KEY = "wz-yl-cfg-v1";
 
@@ -4062,7 +4063,8 @@ function ylCfgSum() {
     `▶ 导出 ${n ? n + " 张" : "全部有怪地图"}（每张沿地面自动采窗）`
     + ` · 随机布局 ${YLCFG.lay} · 每布局 ${YLCFG.maxv || "不限"} 窗 · ${YLCFG.size}`
     + ` · ${YLCFG.workers} 线程并发`
-    + ` · 类别：${cls.join(" / ") || "无"} · 全部进 train`;
+    + ` · 类别：${cls.join(" / ") || "无"} · 全部进 train`
+    + (YLCFG.zip ? " · 边导出边打包 ZIP" : "");
 }
 
 function ylCfgSave() {
@@ -4073,6 +4075,7 @@ function ylCfgSave() {
   YLCFG.size = $("#yl-cfg-size").value || "1366x768";
   for (const k of ["mob", "boss", "drop", "player"])
     YLCFG[k] = $("#yl-cfg-" + k).checked;
+  YLCFG.zip = $("#yl-cfg-zip").checked;
   $("#yl-cfg-lay").value = YLCFG.lay;
   $("#yl-cfg-maxv").value = YLCFG.maxv;
   $("#yl-cfg-workers").value = YLCFG.workers;
@@ -4100,6 +4103,7 @@ function ylCfgLoad() {
   }
   for (const k of ["mob", "boss", "drop", "player"])
     $("#yl-cfg-" + k).checked = YLCFG[k];
+  $("#yl-cfg-zip").checked = YLCFG.zip;
   ylCfgSum();
 }
 
@@ -4425,7 +4429,7 @@ async function yoloStart() {
     const body = {
       maps, cls: CLSMODE,
       layouts: YLCFG.lay, size: YLCFG.size, max_views: YLCFG.maxv,
-      workers: YLCFG.workers,
+      workers: YLCFG.workers, auto_zip: YLCFG.zip,
       mob: YLCFG.mob, boss: YLCFG.boss, drop: YLCFG.drop, player: YLCFG.player,
     };
     // 当前地图手动精调过窗口 → 这张图按你摆的位置导，其余图自动采样
@@ -4448,7 +4452,7 @@ $("#yl-cfg-btn").onclick = (e) => {
   if (!pop.hidden) ylCfgLoad();          // 每次打开回填当前设置
 };
 for (const id of ["yl-cfg-lay", "yl-cfg-maxv", "yl-cfg-workers", "yl-cfg-size", "yl-cfg-mob",
-                  "yl-cfg-boss", "yl-cfg-drop", "yl-cfg-player"]) {
+                  "yl-cfg-boss", "yl-cfg-drop", "yl-cfg-player", "yl-cfg-zip"]) {
   const el = $("#" + id);
   el.onchange = ylCfgSave;
   if (el.type === "text") el.onblur = ylCfgSave;

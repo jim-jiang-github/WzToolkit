@@ -45,6 +45,7 @@ import struct
 import sys
 import threading
 import time
+import zipfile
 from collections import OrderedDict
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -5328,6 +5329,38 @@ _yjob: dict = {"running": False, "error": "", "stage": "", "done": 0, "total": 0
 _ylock = threading.Lock()
 _ystop = threading.Event()
 _ANN_LOCK = threading.Lock()   # annotations.jsonl 单写句柄，并行导出时追加要排队
+# 边导出边打包（2026-11-18）：每张图落盘后立刻追加进 ZIP（ZIP_STORED，JPEG 已经
+# 压过）。追加模式每次都重写中央目录，所以中途停止/崩溃时已入包的文件依然可解压。
+_ZIP_LOCK = threading.Lock()
+_YZIP_SEEN: dict = {}          # zip 路径 → 已入包条目集合（防重复追加）
+
+
+def _yolo_zip_add(zpath: Path, paths: list, base: Path) -> int:
+    """把 paths 里还没入包的文件追加进 zpath（arcname 按 base 相对路径），返回新增数。"""
+    if not paths:
+        return 0
+    key = str(zpath)
+    with _ZIP_LOCK:
+        seen = _YZIP_SEEN.setdefault(key, set())
+        new = []
+        for p in paths:
+            try:
+                arc = Path(p).relative_to(base).as_posix()
+            except Exception:                      # noqa: BLE001
+                continue
+            if arc not in seen:
+                new.append((Path(p), arc))
+        if not new:
+            return 0
+        zpath.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(zpath, "a", zipfile.ZIP_STORED, allowZip64=True) as z:
+            for p, arc in new:
+                try:
+                    z.write(p, arc)
+                    seen.add(arc)
+                except Exception:                  # noqa: BLE001
+                    pass
+        return len(new)
 
 
 def _yolo_log(msg: str) -> None:
@@ -5829,7 +5862,8 @@ def _yolo_composite(mid: str, cls: bool, seed: str):
 def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
               val_pct: int, flags: dict, out_root: Path,
               windows: dict | None = None, cover: bool = False,
-              max_views: int = 0, li_off: int = 0, workers: int = 3) -> None:
+              max_views: int = 0, li_off: int = 0, workers: int = 3,
+              auto_zip: bool = False) -> None:
     # li_off：布局序号偏移（补导第 N 套布局时用，seed 也随之错开不重复）
     # workers：并发线程数（2026-11-17 加）。**地图级并行**：每张图一条线程独立
     # 走「导出 → 逐布局/逐窗口合成（怪/掉落/玩家随机坐标）→ 落盘 + 标注」。
@@ -5842,6 +5876,7 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
     from concurrent.futures import ThreadPoolExecutor, as_completed
     runs = out_root
     run = runs / time.strftime("%Y%m%d-%H%M%S")
+    zpath = run.with_suffix(".zip") if auto_zip else None   # 边导边打包的目标包
     d_tr, d_va = run / "images" / "train", run / "images" / "val"
     l_tr, l_va = run / "labels" / "train", run / "labels" / "val"
     workers = max(1, min(16, int(workers)))
@@ -5883,7 +5918,7 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
             _yjob.update(running=True, error="", stage=f"并发×{workers} 渲染中",
                          done=0, total=0, images=0, maps=0, total_maps=len(maps),
                          boxes={k: 0 for k in YOLO_CLASSES}, failed=[],
-                         out=str(run), url="")
+                         out=str(run), url="", zip="", zipped=0)
         samples_all: list = []
 
         def one_map(mid: str, ki: int) -> tuple[int, dict, list]:
@@ -5891,6 +5926,7 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
             n_img = 0
             counts = {k: 0 for k in YOLO_CLASSES}
             samples: list = []
+            files_written: list = []      # 边导出边打包：本图已落盘待入包的文件
             if _ystop.is_set():
                 return n_img, counts, samples
             try:
@@ -6028,11 +6064,13 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
                                                  mob_name=mobname, iname=iname)
                     name = f"{mid}_{li:02d}_{vi:03d}"
                     split = "val" if split_val else "train"
-                    img.save((d_va if split_val else d_tr) / f"{name}.jpg", quality=88)
-                    with open((l_va if split_val else l_tr) / f"{name}.txt", "w",
-                              encoding="utf-8") as fh:
+                    ip = (d_va if split_val else d_tr) / f"{name}.jpg"
+                    lp = (l_va if split_val else l_tr) / f"{name}.txt"
+                    img.save(ip, quality=88)
+                    with open(lp, "w", encoding="utf-8") as fh:
                         for (c, cx, cy, bw, bh) in lbl:
                             fh.write(f"{c} {cx:.6f} {cy:.6f} {bw:.6f} {bh:.6f}\n")
+                    files_written += [ip, lp]
                     # 命名标注（怪名/物品名/玩家名）：annotations.jsonl 一行一图
                     with _ANN_LOCK:
                         ann.write(json.dumps(
@@ -6045,6 +6083,12 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
                         samples.append((img, lbl, W, H))
                     with _ylock:
                         _yjob["done"] = _yjob.get("done", 0) + 1
+            if zpath and files_written:                # 本图收尾 → 整批追加进 ZIP
+                got = _yolo_zip_add(zpath, files_written, run)
+                files_written.clear()
+                if got:
+                    with _ylock:
+                        _yjob["zipped"] = _yjob.get("zipped", 0) + got
             return n_img, counts, samples
 
         with ThreadPoolExecutor(max_workers=workers) as ex:
@@ -6081,6 +6125,20 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
         with _ylock:
             _yjob.update(running=False, stage="完成", url=url)
         ann.close()
+        if zpath:
+            # 兜底清扫：异常/停止导致某张图没走上「图完即入包」，这里补进去
+            # （seen 集合去重，重复调用只是空转）
+            rest = [p for p in run.rglob("*") if p.is_file()
+                    and p.suffix.lower() in (".jpg", ".txt", ".jsonl", ".yaml",
+                                             ".bat", ".ps1", ".yml")]
+            _yolo_zip_add(zpath, rest, run)
+            with _ylock:
+                _yjob["zip"] = str(zpath)
+            try:
+                mb = zpath.stat().st_size / 1e9
+                _yolo_log(f"ZIP 已同步完成：{zpath.name}（{mb:.2f}GB）")
+            except Exception:                      # noqa: BLE001
+                pass
         _yolo_log(f"完成：{tot_img} 张图 / {tot_boxes} 个框 → {run}")
         _yolo_log("训练包就绪：双击包里的 train.bat 自动装环境并开始训练")
     except Exception as e:                         # noqa: BLE001
@@ -6149,19 +6207,22 @@ def c_yolo_export(body: dict) -> dict:
     # 并发线程数（2026-11-17 加）：同时合成几张地图。随机坐标由 seed 决定不受
     # 并发影响；线程多主要吃内存（每线程一张整图底图 + 纹理库）
     workers = max(1, min(16, int(body.get("workers") or 3)))
+    # 边导出边打包（2026-11-18）：每张图落盘即追加进 .exports/yolo/<轮次>.zip，
+    # 导出结束 ZIP 已经就绪，省掉事后全量压缩那一趟
+    auto_zip = bool(body.get("auto_zip"))
     _ystop.clear()
     with _ylock:
         _yjob.update(running=True, error="", stage="启动", done=0,
-                     total=0, log=[], out="", url="",
+                     total=0, log=[], out="", url="", zip="", zipped=0,
                      images=0, maps=0, total_maps=len(maps),
                      boxes={k: 0 for k in YOLO_CLASSES},
                      failed=[])
     threading.Thread(target=_yolo_run,
                      args=(maps, mode, layouts, sizes, val_pct, flags,
                            EXPORTS / "yolo", windows, cover, max_views,
-                           0, workers),
+                           0, workers, auto_zip),
                      daemon=True).start()
-    return {"started": True, "maps": len(maps),
+    return {"started": True, "maps": len(maps), "auto_zip": auto_zip,
             "total": 0, "layouts": layouts, "sizes": sizes, "workers": workers}
 
 
