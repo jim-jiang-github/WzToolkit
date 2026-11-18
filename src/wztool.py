@@ -313,6 +313,7 @@ def c_state() -> dict:
             "cn": {"data": str(cn), "nx_dir": str(CN_NX)} if cn else None,
             "cls": _cls_state(),
             "dmg": _dmg_state(),
+            "player_pool": _player_pool_state(),
             "tools_ok": tools_ok(),
             "exports": str(EXPORTS),
             "ui": c_ui()["ui"]}
@@ -530,7 +531,9 @@ def c_workspace(path: str) -> dict:
                 # 怀旧服大图库状态（WZJS 1750 张可渲染地图；stale=客户端更新过要重建）
                 "wzjs": _wzjs_state(),
                 # 伤害数字库状态（Effect/BasicEff.img 的 No* 数字集）
-                "dmg": _dmg_state()}
+                "dmg": _dmg_state(),
+                # 玩家外观池（YOLO 导出每窗口读现成 PNG，避免逐窗口 nxchar）
+                "player_pool": _player_pool_state()}
     files = []
     for f in sorted(p.glob("*.wz")):
         if f.name.endswith(".segs"):           # 下载器没下完的标记
@@ -4349,7 +4352,7 @@ def c_char_players() -> dict:
 
 
 def _composite_players(outdir: Path | None, mj: dict, base_png, seed: str,
-                       no_bg: bool = False):
+                       no_bg: bool = False, pool: list | None = None):
     """把 0~5 个随机玩家贴到地面上，产出 preview_players.png。
 
     外观/名字/站位全部由 seed 决定（同 seed 同布局，与 _composite_mobs 同款）：
@@ -4358,8 +4361,20 @@ def _composite_players(outdir: Path | None, mj: dict, base_png, seed: str,
     namelabel.draw(absp+(0,-4))、字形向下展开 → 名字落在角色脚下），带
     NAMETAG 黑 60% 半透明圆角背板（GraphicsGL.cpp:976）、白字居中。
     返回 (png路径, places)，places 带名字与像素框。
+
+    pool（2026-11-18）：建库阶段预渲染好的外观池，导出时传入 → 每窗口只读
+    现成 PNG，跳过 nxchar dump（单窗口 888ms → ~1ms）。pool=None 时自动探测，
+    没建好就回退到原来的「每窗口现渲一套」，页面叠加层不受影响。
+
+    ⚠ seed 语义：池模式相对「池化之前」的旧导出是有意的变化——外观从
+    「按窗口 seed 现生成」变成「按 seed 从固定池里挑」。选池用独立 rng，
+    主 rng 只消耗在玩家数/镜像/站位上，所以同 seed 的玩家数不变、池大小
+    或池内容调整也不会让站位漂移，并行与串行仍一致；但站位/画面与旧无池
+    导出同 seed 不再逐像素相同（rng 消耗序列不同）。已导出的旧数据集不受影响。
     """
     from PIL import Image, ImageDraw, ImageFont
+    if pool is None:
+        pool = _player_pool_load()
     fhs = [(float(f["x1"]), float(f["y1"]), float(f["x2"]), float(f["y2"]))
            for f in mj.get("foothold", [])]
     if not fhs:
@@ -4370,6 +4385,9 @@ def _composite_players(outdir: Path | None, mj: dict, base_png, seed: str,
     im = (base_png if isinstance(base_png, Image.Image)
           else Image.open(base_png).convert("RGBA"))
     rng = random.Random(f"{seed}:players")
+    # 池模式：选哪套/哪帧交给独立 rng，主 rng 的消耗序列只由玩家数与站位
+    # 决定 → 池大小/池内容变了也不会让同 seed 的框漂移；无池旧路径不变。
+    look_rng = random.Random(f"{seed}:players:look") if pool else None
     try:                                       # 客户端字体是 12px 宋体位图字
         f = ImageFont.truetype("C:/Windows/Fonts/simsun.ttc", 12)
     except Exception:                          # noqa: BLE001
@@ -4377,13 +4395,21 @@ def _composite_players(outdir: Path | None, mj: dict, base_png, seed: str,
     places: list[dict] = []
     tags: list[tuple[int, int, str]] = []
     for _ in range(rng.randint(0, 5)):
-        look = _rand_player_look(rng)
-        try:
-            fr = _player_stand(look["spec"], rng)
-        except Exception:                      # noqa: BLE001
-            continue
-        if fr is None:
-            continue
+        if pool:
+            # 建库产物：seed 决定选哪套 + 哪帧，只读现成 PNG（无 nxchar / 无渲染）
+            ent = look_rng.choice(pool)
+            if not ent["frames"]:
+                continue
+            look = {"name": ent["name"]}
+            fr = look_rng.choice(ent["frames"])
+        else:
+            look = _rand_player_look(rng)
+            try:
+                fr = _player_stand(look["spec"], rng)
+            except Exception:                      # noqa: BLE001
+                continue
+            if fr is None:
+                continue
         img = Image.open(fr["path"]).convert("RGBA")
         flip = rng.random() < 0.5
         if flip:                               # 镜像后锚点 = 帧宽 - 原锚点
@@ -4428,6 +4454,186 @@ def _composite_players(outdir: Path | None, mj: dict, base_png, seed: str,
     out = outdir / ("preview_players_nobg.png" if no_bg else "preview_players.png")
     (im if no_bg else im.convert("RGB")).save(out)
     return out, places
+
+
+# ── 玩家外观池（建库产物，2026-11-18）────────────────────────────────────
+# 导出每个窗口原本都要按 seed 现生成一套全新随机外观 → 跑一次 nxchar dump +
+# 解码合成几十张图层 PNG。实测单窗口 888ms 里 96.5% 花在这，且 120 窗口 =
+# 120 套不同外观、磁盘缓存只命中 7%（.cache/char 堆了 35 万个目录）。
+# 改成「加载/转换官方资源时一次性预渲染 N 套」，导出只读现成 PNG：选池用独立
+# rng，同 seed 可复现、池大小变化不影响站位、并行与串行一致。注意这是相对旧
+# 导出的有意变化（外观来源改了，同 seed 画面不再逐像素相同），旧数据集不受影响。
+PLAYER_POOL_DIR = CACHE / "player-pool"
+PLAYER_POOL_V = 1                         # 池规则变更时 +1，旧池自动作废
+PLAYER_POOL_N = 128                       # 预渲染套数（约 40s，一次性）
+_PPOOL_LOCK = threading.Lock()
+_PPOOL_MEMO: tuple[float, list] | None = None  # (pool.json mtime, items)
+_PPOOL_BUILDING = threading.Lock()            # 建池单飞（转换/导出并发触发）
+
+
+def _ppool_stamp() -> str:
+    """池跟 Character.nx 绑定：换数据源/重转人物素材后自动作废。"""
+    try:
+        p = _char_nx()
+        st = p.stat()
+        return f"{st.st_mtime_ns}:{st.st_size}:{CHAR_DUMP_V}:{PLAYER_POOL_V}:{PLAYER_POOL_N}"
+    except Exception:                          # noqa: BLE001
+        return ""
+
+
+def _ppool_manifest() -> dict | None:
+    try:
+        d = json.loads((PLAYER_POOL_DIR / "pool.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if d.get("v") != PLAYER_POOL_V or d.get("stamp") != _ppool_stamp():
+        return None
+    items = d.get("items")
+    if not isinstance(items, list) or not items:
+        return None
+    # 池文件被手删 / 拷走一半时不能算就绪：整套逐帧验，缺一张就重建
+    for it in items:
+        frs = it.get("frames") or []
+        if not frs or not all((PLAYER_POOL_DIR / fr["file"]).is_file()
+                             for fr in frs):
+            return None
+    return d
+
+
+def _ppool_available() -> bool:
+    """有没有可建池的人物数据源（Character.nx 存在）。classic 模式指工作区。"""
+    try:
+        return _char_nx().is_file()
+    except Exception:                          # noqa: BLE001
+        return False
+
+
+def _player_pool_ready() -> bool:
+    return _ppool_manifest() is not None
+
+
+def _player_pool_state() -> dict:
+    d = _ppool_manifest()
+    return {"dir": str(PLAYER_POOL_DIR), "ready": d is not None,
+            "count": len(d["items"]) if d else 0,
+            "building": _PPOOL_BUILDING.locked(), "target": PLAYER_POOL_N,
+            "available": _ppool_available()}
+
+
+def _player_pool_load() -> list:
+    """导出侧读池：[{name, frames:[{path,w,h,ox,oy}]}, ...]；没建好返回 []。
+
+    每个窗口都会调一次 → 按 pool.json 的 mtime 缓存（stat 一次即可），
+    池重建后 mtime 变了自动重读；manifest 里的戳再负责数据源过期。
+    """
+    global _PPOOL_MEMO
+    mf = PLAYER_POOL_DIR / "pool.json"
+    try:
+        mt = mf.stat().st_mtime_ns
+    except OSError:
+        return []
+    with _PPOOL_LOCK:
+        if _PPOOL_MEMO is not None and _PPOOL_MEMO[0] == mt:
+            return _PPOOL_MEMO[1]
+    d = _ppool_manifest()
+    if d is None:
+        return []                              # 数据源换了 / 版本旧了
+    items = []
+    for it in d["items"]:
+        frs = []
+        for fr in it.get("frames") or []:
+            p = PLAYER_POOL_DIR / fr["file"]
+            if not p.is_file():                # 池文件被删 → 整套跳过，不输出半套
+                break
+            frs.append({"path": p, "w": fr["w"], "h": fr["h"],
+                        "ox": fr["ox"], "oy": fr["oy"]})
+        if frs:
+            items.append({"name": it["name"], "frames": frs})
+    with _PPOOL_LOCK:
+        _PPOOL_MEMO = (mt, items)
+    return items
+
+
+def _player_pool_build(log=None, prog=None, force: bool = False) -> dict:
+    """预渲染 N 套随机玩家外观（断点续跑，每套完成就更新 manifest）。
+
+    跟「⬇ 转换缺失数据」同一条后台链：Character.nx 转完自动接着建。
+    池是自包含的（PNG 复制进 player-pool/），不依赖 .cache/char 那 35 万目录。
+    """
+    global _PPOOL_MEMO
+    def say(s: str) -> None:
+        if log:
+            log(s)
+    if _player_pool_ready() and not force:
+        return {"started": False, "message": "玩家外观池已就绪"}
+    if not _PPOOL_BUILDING.acquire(blocking=False):
+        return {"started": False, "message": "玩家外观池正在构建"}
+    try:
+        stamp = _ppool_stamp()
+        if not stamp:
+            raise CliError("没有 Character.nx —— 先转换官方资源", 1)
+        PLAYER_POOL_DIR.mkdir(parents=True, exist_ok=True)
+        # 续跑：按槽位 idx 复用已完成且文件还在的条目（force 则全部重建），
+        # 不能按 len(items) 往后接——中间缺一套会让后面的编号撞车覆盖旧 PNG
+        by_idx: dict[int, dict] = {}
+        if not force:
+            try:
+                old = json.loads((PLAYER_POOL_DIR / "pool.json").read_text(
+                    encoding="utf-8"))
+                if old.get("stamp") == stamp:
+                    for it in (old.get("items") or []):
+                        if not isinstance(it.get("idx"), int):
+                            continue
+                        frs = it.get("frames") or []
+                        if frs and all((PLAYER_POOL_DIR / fr["file"]).is_file()
+                                       for fr in frs):
+                            by_idx[it["idx"]] = it
+            except (OSError, ValueError, TypeError):
+                pass
+        rng = random.Random(20261118)         # 固定 seed：池内容可复现
+        say(f"构建玩家外观池（{PLAYER_POOL_N} 套，已有 {len(by_idx)} 套）…")
+        for i in range(PLAYER_POOL_N):
+            if i in by_idx:
+                look = _rand_player_look(rng)  # 消耗同样随机序列，保证后续套稳定
+                continue
+            look = _rand_player_look(rng)
+            try:
+                res = c_char_render({**look["spec"], "actions": ["stand1"]})
+            except Exception as e:             # noqa: BLE001
+                say(f"  第 {i} 套渲染失败（{e}），跳过")
+                # 失败也让 rng 继续往前走，保证后续套内容稳定
+                continue
+            frs = []
+            for k, fr in enumerate(f for f in res.get("frames", [])
+                                   if f.get("action") == "stand1"):
+                src = Path(res["dir"]) / f"f_{fr['action']}_{fr['frame']}.png"
+                if not src.is_file():
+                    continue
+                fn = f"p{i:03d}_{k}.png"
+                (PLAYER_POOL_DIR / fn).write_bytes(src.read_bytes())
+                frs.append({"file": fn, "w": fr["w"], "h": fr["h"],
+                            "ox": fr["ox"], "oy": fr["oy"]})
+            if not frs:
+                say(f"  第 {i} 套没有 stand1 帧，跳过")
+                continue
+            by_idx[i] = {"idx": i, "name": look["name"], "frames": frs}
+            items = [by_idx[k] for k in sorted(by_idx)]
+            # 每套落一次 manifest：中途停/崩溃下次从已有条目续跑
+            d = {"v": PLAYER_POOL_V, "stamp": stamp, "items": items}
+            tmp = PLAYER_POOL_DIR / "pool.tmp.json"
+            tmp.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, PLAYER_POOL_DIR / "pool.json")
+            if prog:
+                prog(len(items), PLAYER_POOL_N)
+        items = [by_idx[k] for k in sorted(by_idx)]
+        with _PPOOL_LOCK:                      # 重建后让导出侧的 memo 失效
+            _PPOOL_MEMO = None
+        say(f"玩家外观池就绪 ✔（{len(items)} 套 → {PLAYER_POOL_DIR}）")
+        return {"started": True, "count": len(items)}
+    finally:
+        _PPOOL_BUILDING.release()
+        with _PPOOL_LOCK:
+            _PPOOL_MEMO = None
 
 
 def _map_cache_fresh(outdir: Path) -> bool:
@@ -5945,7 +6151,15 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
     zpath = run.with_suffix(".zip") if auto_zip else None   # 边导边打包的目标包
     d_tr, d_va = run / "images" / "train", run / "images" / "val"
     l_tr, l_va = run / "labels" / "train", run / "labels" / "val"
-    workers = max(1, min(16, int(workers)))
+    workers = max(1, min(4, int(workers)))
+    # 玩家外观池：建库阶段预渲染好，导出每窗口只读现成 PNG（否则每窗口 888ms
+    # 都在跑 nxchar）。只加载一次显式传入，避免每个窗口都去 stat/读 manifest。
+    ppool = _player_pool_load()
+    if ppool:
+        _yolo_log(f"玩家外观池已启用（{len(ppool)} 套，导出跳过逐窗口渲染）")
+    else:
+        _yolo_log("⚠ 玩家外观池未就绪：导出会退回「每窗口现渲一套」，速度慢几十倍；"
+                  "建议点数据源面板「⬇ 转换缺失数据」补建")
     ann = None
     try:
         # 防休眠必须放在 try 内：这样连「准备阶段就抛异常」也会被 finally 复位，
@@ -6062,7 +6276,8 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
                             im = got if got is not None else im
                             shared_boxes += [(2, p) for p in pls_d]
                         if flags["player"]:
-                            got, _pls = _composite_players(None, mj, im, lay)
+                            got, _pls = _composite_players(None, mj, im, lay,
+                                                           pool=ppool)
                             im = got if got is not None else im
                             shared_boxes += [(3, p) for p in _pls]
                         for p in mobs:
@@ -6124,7 +6339,8 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
                                 wim = got if got is not None else wim
                                 wboxes += [(2, p) for p in pls_d]
                             if flags["player"]:
-                                got, _pls = _composite_players(None, mj, wim, wlay)
+                                got, _pls = _composite_players(None, mj, wim, wlay,
+                                                               pool=ppool)
                                 wim = got if got is not None else wim
                                 wboxes += [(3, p) for p in _pls]
                             for p in mobs:
@@ -6323,7 +6539,7 @@ def c_yolo_export(body: dict) -> dict:
     max_views = max(0, min(64, int(_mv))) if _mv not in (None, "") else 32
     # 并发线程数（2026-11-17 加）：同时合成几张地图。随机坐标由 seed 决定不受
     # 并发影响；线程多主要吃内存（每线程一张整图底图 + 纹理库）
-    workers = max(1, min(16, int(body.get("workers") or 3)))
+    workers = max(1, min(4, int(body.get("workers") or 3)))
     # 边导出边打包（2026-11-18）：每张图落盘即追加进 .exports/yolo/<轮次>.zip，
     # 导出结束 ZIP 已经就绪，省掉事后全量压缩那一趟
     auto_zip = bool(body.get("auto_zip"))
@@ -6649,6 +6865,12 @@ def _web_convert(names: list[str], force: bool) -> dict:
     # 这一次转换任务（两种数据源模式都生效——大图库只看 mxdclassic Unity 包）
     wzjs_todo = (_cls_w_dir() is not None and not _wzjs_ready()
                  and not _wzjsjob["running"])
+    # 玩家外观池：Character.nx 就绪即可预渲染（YOLO 导出每窗口读现成 PNG，
+    # 不建的话导出会退回逐窗口 nxchar，慢几十倍）。跟其它库一样并进这次任务。
+    # 只看「池是否就绪」、不看「此刻有没有 Character.nx」——首次转换时人物素材
+    # 是这次才转出来的，建池放到 work() 末尾（转换完成后）执行即可覆盖两种
+    # 数据源模式；真没有人物素材时建池只记一行失败日志，不阻断其它库。
+    pool_todo = not _player_pool_ready()
     if _cn_mode() is not None:
         paths = {"String.nx": CN_NX / "String.nx", "Map.nx": CN_NX / "Map.nx",
                  "Mob.nx": CN_NX / "Mob.nx", "Character.nx": CN_NX / "Character.nx",
@@ -6668,7 +6890,7 @@ def _web_convert(names: list[str], force: bool) -> dict:
         else:
             mapall_todo = "Map.nx" in todo_names     # 本次会转出 Map.nx → 全量必跑
         if not todo_names and not cls_todo and not wzjs_todo \
-                and not dmg_todo and not mapall_todo:
+                and not dmg_todo and not mapall_todo and not pool_todo:
             return {"started": False, "message": "国服数据已转换完成（.cache\\cn）"}
         cn_todo = todo_names
     else:
@@ -6687,6 +6909,8 @@ def _web_convert(names: list[str], force: bool) -> dict:
         total += 1                      # 伤害数字库同上
     if mapall_todo:
         total += 1                      # 全库出图算一项（进度用它自己的 frac 走满）
+    if pool_todo:
+        total += 1                      # 玩家外观池算一项
     with _lock:
         if _job["running"]:
             raise CliError("已有转换在跑，等它完成", 1)
@@ -6728,7 +6952,6 @@ def _web_convert(names: list[str], force: bool) -> dict:
                                   _job.update(stage=stage, frac=frac))
                     finally:
                         _job.update(stage="", frac=0.0)
-                _job.update(stage="", done=_job["total"], frac=0.0)
             else:
                 for wz in todo:
                     _convert_one(wz, lambda s: _job["log"].append(s))
@@ -6741,6 +6964,22 @@ def _web_convert(names: list[str], force: bool) -> dict:
                     if _wzjsjob["error"]:
                         _job["log"].append(f"怀旧服大图库出错：{_wzjsjob['error']}")
                     _job["done"] += 1
+            # 玩家外观池放在两个数据源分支之后：首次转换时 Character.nx 是这次
+            # 才转出来的，此刻才一定有；两种模式都走同一份建池逻辑，进度条不虚。
+            if pool_todo:
+                _job["log"].append(
+                    "接着预渲染玩家外观池（YOLO 导出每窗口读现成 PNG，"
+                    "不建的话导出会慢几十倍；约 40 秒）…")
+                try:
+                    _player_pool_build(
+                        log=lambda s: _job["log"].append(s),
+                        prog=lambda done, tot: _job.update(
+                            stage=f"玩家外观池 {done}/{tot}", frac=done / max(1, tot)))
+                except Exception as exc:      # noqa: BLE001 - 建池失败不阻断其它库
+                    _job["log"].append(f"玩家外观池构建失败：{exc}（导出仍可跑，会慢些）")
+                _job["done"] += 1
+                _job.update(stage="", frac=0.0)
+            _job.update(stage="", done=_job["total"], frac=0.0)
             _job["log"].append("全部完成 ✔")
             # 数据刚变 —— 顺手把小地图库（找图用的 PNG 目录 + 签名索引）预热出来，
             # 别等用户第一次点「找图」才现解压（那一次要等一分钟）
@@ -6817,6 +7056,13 @@ def _web_reconvert() -> dict:
                 _job["done"] = len(need)
             else:
                 log(".cache\\cn 的 .nx 都在，跳过转换，直接重建小地图库")
+            # 玩家外观池跟着「重新转换」一起强制重建（人物素材可能刚重转过）
+            if _ppool_available():
+                log("重建玩家外观池（YOLO 导出加速用）…")
+                try:
+                    _player_pool_build(log=log, force=True)
+                except Exception as exc:       # noqa: BLE001 - 不阻断后续建库
+                    log(f"玩家外观池失败：{exc}（导出仍可跑，会慢些）")
             # 强制重建：删掉三处戳，让 mini-all / 兜底 / 签名都重跑
             for name in ("index.meta.json", "auto.meta.json", "thumbs.npz"):
                 f = MMIDX / name
