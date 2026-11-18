@@ -5573,8 +5573,10 @@ def _yolo_label(boxes: list, left: int, top: int, W: int, H: int,
                 iname: dict | None = None) -> tuple:
     """世界（合成图）坐标框 → YOLO 归一化框；可见面积 <25% 的不标（露太少学不了）。
 
-    返回 (txt框列表, 命名框列表)：后者给 annotations.jsonl（用户 2026-11-17：
-    标注数据要带怪物名字和掉落物品名字），怪=怪名、掉落=物品名、玩家=随机名。
+    返回 (txt框列表, 命名框列表)：后者给 annotations.jsonl（2026-11-17：
+    标注数据要带怪物名字和掉落物品名字），怪=怪名、掉落=物品名。
+    2026-11-18 用户：随机玩家名是生成器编的、没有意义，玩家框只标类别
+    （c=3）不写 name，避免把无意义的随机字符串混进标注。
     """
     out: list = []
     named: list = []
@@ -5604,9 +5606,10 @@ def _yolo_label(boxes: list, left: int, top: int, W: int, H: int,
                 ent["name"] = "金币"
             else:
                 ent["name"] = (iname or {}).get(iid.zfill(8), "")
-        else:                                  # player：合成时已带随机名
-            ent["id"] = ""
-            ent["name"] = str(p.get("name", "")) or "player"
+        else:                                  # player：只标类别，不写随机名
+            # 2026-11-18 用户：随机玩家名没有意义，标注里不需要出现；
+            # cls=3 已经表明「这是玩家」，不再附 id/name 字段
+            pass
         named.append(ent)
     return out, named
 
@@ -5794,7 +5797,7 @@ _Y_README_TXT = """WzToolkit YOLO 训练包（导出即得，双击即训）
 包内文件：
   images\\train|val\\   训练/验证图（1366x768 客户端画面合成）
   labels\\train|val\\   同名 YOLO txt 标注（4 类：mob / boss / drop / player）
-  annotations.jsonl    每张图一行：所有框 + 怪物名 / 物品名 / 玩家名
+  annotations.jsonl    每张图一行：所有框 + 怪物名 / 物品名（玩家只标类别）
   dataset.yaml         ultralytics 数据集描述
   classes.txt          类别顺序（与 txt 第一列对应）
   _preview.jpg         抽检拼图（训练前先看它确认标注贴合）
@@ -6151,7 +6154,7 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
                         for (c, cx, cy, bw, bh) in lbl:
                             fh.write(f"{c} {cx:.6f} {cy:.6f} {bw:.6f} {bh:.6f}\n")
                     files_written += [ip, lp]
-                    # 命名标注（怪名/物品名/玩家名）：annotations.jsonl 一行一图
+                    # 命名标注（怪名/物品名；玩家只标类别）：annotations.jsonl 一行一图
                     with _ANN_LOCK:
                         ann.write(json.dumps(
                             {"file": f"images/{split}/{name}.jpg", "map": mid,
