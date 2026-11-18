@@ -4384,15 +4384,15 @@ async function yoloPoll() {
     $("#yl-prog").hidden = false;
     $("#yl-stage").textContent = d.error ? "出错"
       : (d.running ? (d.stage || "跑着…") : "完成");
-    // 进度条按「整张图」走（total_maps = 本轮地图总数，固定 339）：
-    // 窗口级 done/total 是边跑边累计的，直接用会一直停在 99% 虚高
+    // 百分比由后端算好（整图完成 + 各在跑线程的图内完成比例，两位小数）：
+    // 只按整图算 339 张要 3~5 分钟才跳一格，看起来像卡死
     const tm = d.total_maps || 0;
-    const pct = tm ? Math.round(d.maps / tm * 100)
-      : (d.total ? Math.round(d.done / d.total * 100) : (d.running ? 0 : 100));
+    const pct = typeof d.pct === "number" ? d.pct
+      : (tm ? d.maps / tm * 100 : 0);
     $("#yl-pct").textContent = tm
-      ? `${d.maps}/${tm} 图 · ${d.done}/${d.total} 窗（${pct}%）`
-      : (d.total ? `${d.done}/${d.total}（${pct}%）` : "");
-    $("#yl-fill").style.width = pct + "%";
+      ? `${d.maps}/${tm} 图 · ${d.done}/${d.total} 窗 · ${pct.toFixed(2)}%`
+      : (d.total ? `${d.done}/${d.total} · ${pct.toFixed(2)}%` : "");
+    $("#yl-fill").style.width = Math.min(100, pct).toFixed(2) + "%";
     $("#yl-sub").textContent = d.images
       ? `已出 ${d.images} 张图 · 框：怪 ${d.boxes.mob} / BOSS ${d.boxes.boss} / 掉落 ${d.boxes.drop} / 玩家 ${d.boxes.player}`
         + (d.failed.length ? ` · 跳过 ${d.failed.length} 张图（日志见下）` : "")
@@ -4410,7 +4410,7 @@ async function yoloPoll() {
       + `双击里面的 train.bat 就会自动装环境（Python/PyTorch）并开始训练；`
       + `想离线训练：把自己下的 yolo11s 权重改名 yolo11s.pt 丢进这个目录（不放就联网下）；`
       + `训练前先看 _preview.jpg 抽检标注，标注名字表在 annotations.jsonl`;
-  if (d.running) YLTIMER = setTimeout(yoloPoll, 800);
+  if (d.running) YLTIMER = setTimeout(yoloPoll, 500);
 }
 
 async function yoloStart() {

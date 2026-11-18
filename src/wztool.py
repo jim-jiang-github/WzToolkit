@@ -5918,7 +5918,7 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
             _yjob.update(running=True, error="", stage=f"并发×{workers} 渲染中",
                          done=0, total=0, images=0, maps=0, total_maps=len(maps),
                          boxes={k: 0 for k in YOLO_CLASSES}, failed=[],
-                         out=str(run), url="", zip="", zipped=0)
+                         out=str(run), url="", zip="", zipped=0, inflight={})
         samples_all: list = []
 
         def one_map(mid: str, ki: int) -> tuple[int, dict, list]:
@@ -5953,6 +5953,11 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
             # 大量以 0000 结尾，取尾两位会整段整段落进同一侧
             split_val = (int(hashlib.md5(mid.encode()).hexdigest()[:8], 16) % 100
                          < val_pct) if mid.isdigit() else False
+            # 平滑进度：本图窗口 done/total 挂进 inflight，c_yolo_status 把各在跑图
+            # 的完成比例加起来算总百分比（整图步进 1/339 太粗，进度条像卡住）
+            mi = {"done": 0, "total": 0}
+            with _ylock:
+                _yjob["inflight"][mid] = mi
             for _li in range(layouts):
                 li = _li + li_off
                 if _ystop.is_set():
@@ -6019,6 +6024,7 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
                         views = [views[i] for i in idx]
                 with _ylock:
                     _yjob["total"] = _yjob.get("total", 0) + len(views)
+                    mi["total"] += len(views)
                 for vi, v in enumerate(views):
                     if _ystop.is_set():
                         break
@@ -6058,6 +6064,7 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
                             _yolo_log(f"{mid} 窗口 {vi} 合成失败：{e}")
                             with _ylock:
                                 _yjob["done"] = _yjob.get("done", 0) + 1
+                                mi["done"] += 1
                             continue
                         img = _yolo_window(wim, backs, tex, l, t, W, H, minx, miny)
                         lbl, named = _yolo_label(wboxes, l, t, W, H,
@@ -6083,6 +6090,9 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
                         samples.append((img, lbl, W, H))
                     with _ylock:
                         _yjob["done"] = _yjob.get("done", 0) + 1
+                        mi["done"] += 1
+            with _ylock:
+                _yjob["inflight"].pop(mid, None)
             if zpath and files_written:                # 本图收尾 → 整批追加进 ZIP
                 got = _yolo_zip_add(zpath, files_written, run)
                 files_written.clear()
@@ -6106,6 +6116,7 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
                 except Exception as e:                 # noqa: BLE001
                     with _ylock:
                         _yjob["failed"].append([mid, str(e)])
+                        _yjob["inflight"].pop(mid, None)
                     _yolo_log(f"{mid} 失败：{e}")
                     n_img, counts, samples = 0, {}, []
                 with _ylock:
@@ -6153,7 +6164,26 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
 
 def c_yolo_status() -> dict:
     with _ylock:
-        return {**_yjob, "log": _yjob["log"][-60:]}
+        d = {**_yjob, "log": _yjob["log"][-60:]}
+        tm = _yjob.get("total_maps") or 0
+        if tm:
+            # 百分比 = (已完成整图 + Σ 在跑图的图内完成比例) / 总图数
+            # 16 线程在跑时每几百毫秒就有窗口落地，两位小数看着是连续走的；
+            # 只按整图算会 3~5 分钟才跳一格，像卡死
+            frac = 0.0
+            for mi in (_yjob.get("inflight") or {}).values():
+                t = mi.get("total") or 0
+                if t:
+                    frac += min(1.0, (mi.get("done") or 0) / t)
+            pct = (_yjob.get("maps", 0) + frac) / tm * 100.0
+            pct = min(100.0, max(0.0, pct))
+            if not _yjob.get("running") and not _yjob.get("error"):
+                pct = 100.0
+            d["pct"] = round(pct, 2)
+        else:
+            d["pct"] = 100.0 if (not _yjob.get("running")
+                                 and _yjob.get("images")) else 0.0
+    return d
 
 
 def c_yolo_export(body: dict) -> dict:
@@ -6214,6 +6244,7 @@ def c_yolo_export(body: dict) -> dict:
     with _ylock:
         _yjob.update(running=True, error="", stage="启动", done=0,
                      total=0, log=[], out="", url="", zip="", zipped=0,
+                     pct=0.0, inflight={},
                      images=0, maps=0, total_maps=len(maps),
                      boxes={k: 0 for k in YOLO_CLASSES},
                      failed=[])
