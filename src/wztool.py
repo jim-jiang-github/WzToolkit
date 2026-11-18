@@ -4465,7 +4465,7 @@ def _composite_players(outdir: Path | None, mj: dict, base_png, seed: str,
 # 导出的有意变化（外观来源改了，同 seed 画面不再逐像素相同），旧数据集不受影响。
 PLAYER_POOL_DIR = CACHE / "player-pool"
 PLAYER_POOL_V = 1                         # 池规则变更时 +1，旧池自动作废
-PLAYER_POOL_N = 128                       # 预渲染套数（约 40s，一次性）
+PLAYER_POOL_N = 500                       # 预渲染套数（约 2~3 分钟，一次性）
 _PPOOL_LOCK = threading.Lock()
 _PPOOL_MEMO: tuple[float, list] | None = None  # (pool.json mtime, items)
 _PPOOL_BUILDING = threading.Lock()            # 建池单飞（转换/导出并发触发）
@@ -4479,6 +4479,26 @@ def _ppool_stamp() -> str:
         return f"{st.st_mtime_ns}:{st.st_size}:{CHAR_DUMP_V}:{PLAYER_POOL_V}:{PLAYER_POOL_N}"
     except Exception:                          # noqa: BLE001
         return ""
+
+
+def _ppool_write_manifest(d: dict) -> None:
+    """原子替换写 pool.json（带重试）。
+
+    WebUI 每 15s 轮询 /api/state → 读 pool.json；Windows 上读句柄没开
+    FILE_SHARE_DELETE，正好撞上 os.replace 会抛 WinError 5。建池 500 套
+    每套都落一次 manifest，撞一次就整轮白跑（实测第 107 套撞过），必须重试。
+    """
+    tmp = PLAYER_POOL_DIR / "pool.tmp.json"
+    tmp.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+    err = None
+    for i in range(10):
+        try:
+            os.replace(tmp, PLAYER_POOL_DIR / "pool.json")
+            return
+        except OSError as e:               # noqa: PERF203 - 等读句柄释放
+            err = e
+            time.sleep(0.05 * (i + 1))
+    raise err
 
 
 def _ppool_manifest() -> dict | None:
@@ -4497,6 +4517,11 @@ def _ppool_manifest() -> dict | None:
         if not frs or not all((PLAYER_POOL_DIR / fr["file"]).is_file()
                              for fr in frs):
             return None
+    # 自动槽位 0..N-1 必须齐全：只手动加了一套（idx >= N）不算建好，
+    # 否则「⬇ 转换缺失数据」会跳过补建，导出就只剩这一套外观
+    have = {it.get("idx") for it in items if isinstance(it.get("idx"), int)}
+    if not all(i in have for i in range(PLAYER_POOL_N)):
+        return None
     return d
 
 
@@ -4548,7 +4573,8 @@ def _player_pool_load() -> list:
             frs.append({"path": p, "w": fr["w"], "h": fr["h"],
                         "ox": fr["ox"], "oy": fr["oy"]})
         if frs:
-            items.append({"name": it["name"], "frames": frs})
+            items.append({"name": it["name"], "frames": frs,
+                          "manual": bool(it.get("spec"))})
     with _PPOOL_LOCK:
         _PPOOL_MEMO = (mt, items)
     return items
@@ -4619,10 +4645,8 @@ def _player_pool_build(log=None, prog=None, force: bool = False) -> dict:
             by_idx[i] = {"idx": i, "name": look["name"], "frames": frs}
             items = [by_idx[k] for k in sorted(by_idx)]
             # 每套落一次 manifest：中途停/崩溃下次从已有条目续跑
-            d = {"v": PLAYER_POOL_V, "stamp": stamp, "items": items}
-            tmp = PLAYER_POOL_DIR / "pool.tmp.json"
-            tmp.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
-            os.replace(tmp, PLAYER_POOL_DIR / "pool.json")
+            _ppool_write_manifest({"v": PLAYER_POOL_V, "stamp": stamp,
+                                   "items": items})
             if prog:
                 prog(len(items), PLAYER_POOL_N)
         items = [by_idx[k] for k in sorted(by_idx)]
@@ -4634,6 +4658,108 @@ def _player_pool_build(log=None, prog=None, force: bool = False) -> dict:
         _PPOOL_BUILDING.release()
         with _PPOOL_LOCK:
             _PPOOL_MEMO = None
+
+
+def _ppool_items_loose() -> list:
+    """宽松读池（列表展示用）：只验版本/戳/文件在，不要求自动槽位 0..N-1 齐全。
+
+    用户手动加了一套、自动池还没补建时，也要能在界面上看到那一套；导出侧
+    仍走严格的 `_player_pool_load()`，半套池不参与合成。
+    """
+    try:
+        d = json.loads((PLAYER_POOL_DIR / "pool.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if d.get("v") != PLAYER_POOL_V or d.get("stamp") != _ppool_stamp():
+        return []
+    items = []
+    for it in d.get("items") or []:
+        frs = []
+        for fr in it.get("frames") or []:
+            p = PLAYER_POOL_DIR / fr["file"]
+            if not p.is_file():
+                break
+            frs.append({"path": p, "w": fr["w"], "h": fr["h"],
+                        "ox": fr["ox"], "oy": fr["oy"]})
+        if frs:
+            items.append({"name": it["name"], "frames": frs,
+                          "manual": bool(it.get("spec"))})
+    return items
+
+
+def c_ppool_list() -> dict:
+    """人物素材页右侧「外观池」栏：每套用第一帧当缩略图（走 /preview/ 静态路由）。"""
+    out = []
+    for it in _ppool_items_loose():
+        fr = it["frames"][0]
+        out.append({"name": it["name"], "n": len(it["frames"]),
+                    "url": "/preview/" + fr["path"].relative_to(CACHE).as_posix(),
+                    "w": fr["w"], "h": fr["h"], "manual": it.get("manual", False)})
+    return {"ready": _player_pool_ready(), "items": out,
+            "state": _player_pool_state()}
+
+
+def c_ppool_add(body: dict) -> dict:
+    """把人物素材页当前选装追加进外观池（手动条目，idx 排在自动 N 套之后）。
+
+    渲染走 c_char_render（per-key 缓存，重复加几乎不耗时），stand1 帧复制进
+    player-pool/；归一化 spec 去重避免同一套刷屏。池没建满时只追加、不触发
+    2 分钟的全量建池——数据源面板会显示「未建」，点「⬇ 转换缺失数据」补齐
+    自动槽位时 by_idx 续跑会保留这些手动条目。
+    """
+    spec_in = body.get("spec") if isinstance(body, dict) else None
+    if not isinstance(spec_in, dict) or not spec_in:
+        raise CliError("spec 必填（人物素材页当前的选装）", 1)
+    if not _ppool_available():
+        raise CliError("没有 Character.nx —— 先转换官方人物素材", 1)
+    res = c_char_render({**spec_in, "actions": ["stand1"]})
+    src = [(Path(res["dir"]) / f"f_{fr['action']}_{fr['frame']}.png", fr)
+           for fr in res.get("frames", []) if fr.get("action") == "stand1"]
+    src = [(p, fr) for p, fr in src if p.is_file()]
+    if not src:
+        raise CliError("这套选装没有 stand1 帧，加不进池", 1)
+    sp = res["spec"]                       # 归一化后的 spec，用于去重
+    if not _PPOOL_BUILDING.acquire(blocking=False):
+        raise CliError("玩家外观池正在构建，稍后再加", 1)
+    try:
+        stamp = _ppool_stamp()
+        if not stamp:
+            raise CliError("没有 Character.nx —— 先转换官方人物素材", 1)
+        PLAYER_POOL_DIR.mkdir(parents=True, exist_ok=True)
+        mf = PLAYER_POOL_DIR / "pool.json"
+        try:
+            d = json.loads(mf.read_text(encoding="utf-8"))
+            items = d.get("items") if d.get("v") == PLAYER_POOL_V \
+                and d.get("stamp") == stamp else []
+        except (OSError, ValueError, AttributeError, TypeError):
+            items = []
+        if not isinstance(items, list):
+            items = []
+        for it in items:
+            if it.get("spec") == sp:
+                return {"added": False, "count": len(items),
+                        "message": f"这套选装已在池里（{it.get('name') or '无名'}）"}
+        idx = max([PLAYER_POOL_N - 1] +
+                  [it["idx"] for it in items if isinstance(it.get("idx"), int)]) + 1
+        frs = []
+        for k, (p, fr) in enumerate(src):
+            fn = f"p{idx:03d}_{k}.png"
+            (PLAYER_POOL_DIR / fn).write_bytes(p.read_bytes())
+            frs.append({"file": fn, "w": fr["w"], "h": fr["h"],
+                        "ox": fr["ox"], "oy": fr["oy"]})
+        name = (body.get("name") or "").strip() \
+            or (random.choice(PLAYER_NAME_PRE) + random.choice(PLAYER_NAME_SUF))
+        items.append({"idx": idx, "name": name, "spec": sp, "frames": frs})
+        _ppool_write_manifest({"v": PLAYER_POOL_V, "stamp": stamp,
+                               "items": items})
+        with _PPOOL_LOCK:
+            _PPOOL_MEMO = None
+        hint = "" if _player_pool_ready() else \
+            "（自动槽位还没补齐：数据源面板点「⬇ 转换缺失数据」建满后才参与导出）"
+        return {"added": True, "idx": idx, "name": name,
+                "count": len(items), "hint": hint}
+    finally:
+        _PPOOL_BUILDING.release()
 
 
 def _map_cache_fresh(outdir: Path) -> bool:
@@ -6134,7 +6260,7 @@ def _yolo_composite(mid: str, cls: bool, seed: str):
 def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
               val_pct: int, flags: dict, out_root: Path,
               windows: dict | None = None, cover: bool = False,
-              max_views: int = 0, li_off: int = 0, workers: int = 3,
+              max_views: int = 0, li_off: int = 0, workers: int = 4,
               auto_zip: bool = False, keepawake: bool = True) -> None:
     # li_off：布局序号偏移（补导第 N 套布局时用，seed 也随之错开不重复）
     # workers：并发线程数（2026-11-17 加）。**地图级并行**：每张图一条线程独立
@@ -6151,7 +6277,7 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
     zpath = run.with_suffix(".zip") if auto_zip else None   # 边导边打包的目标包
     d_tr, d_va = run / "images" / "train", run / "images" / "val"
     l_tr, l_va = run / "labels" / "train", run / "labels" / "val"
-    workers = max(1, min(4, int(workers)))
+    workers = max(1, min(16, int(workers)))
     # 玩家外观池：建库阶段预渲染好，导出每窗口只读现成 PNG（否则每窗口 888ms
     # 都在跑 nxchar）。只加载一次显式传入，避免每个窗口都去 stat/读 manifest。
     ppool = _player_pool_load()
@@ -6211,6 +6337,21 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
                          out=str(run), url="", zip="", zipped=0, inflight={})
         samples_all: list = []
 
+        def bump(mi: dict) -> None:
+            """窗口 +1，并把该图完成比例钉成历史最大值。
+
+            mi["total"] 是逐布局累加的：跑完布局 1 时 done/total=1.0，进入
+            布局 2 时 total 翻倍会让它掉回 0.5 → 百分比整条回跳。用 max 记
+            住历史峰值，total 再涨也不许倒退（图完成时由 maps+1 补齐剩余）。
+            """
+            with _ylock:
+                _yjob["done"] = _yjob.get("done", 0) + 1
+                mi["done"] += 1
+                t = mi["total"] or 0
+                if t:
+                    mi["frac"] = max(mi.get("frac", 0.0),
+                                     min(1.0, mi["done"] / t))
+
         def one_map(mid: str, ki: int) -> tuple[int, dict, list]:
             """单张地图全流程（线程池任务）：返回 (本图张数, 本图框数, 抽检样本)。"""
             n_img = 0
@@ -6245,7 +6386,7 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
                          < val_pct) if mid.isdigit() else False
             # 平滑进度：本图窗口 done/total 挂进 inflight，c_yolo_status 把各在跑图
             # 的完成比例加起来算总百分比（整图步进 1/339 太粗，进度条像卡住）
-            mi = {"done": 0, "total": 0}
+            mi = {"done": 0, "total": 0, "frac": 0.0}
             with _ylock:
                 _yjob["inflight"][mid] = mi
             for _li in range(layouts):
@@ -6354,9 +6495,7 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
                             with _ylock:
                                 _yjob["failed"].append([f"{mid}l{li}w{vi}", str(e)])
                             _yolo_log(f"{mid} 窗口 {vi} 合成失败：{e}")
-                            with _ylock:
-                                _yjob["done"] = _yjob.get("done", 0) + 1
-                                mi["done"] += 1
+                            bump(mi)
                             continue
                         img = _yolo_window(wim, backs, tex, l, t, W, H, minx, miny)
                         lbl, named = _yolo_label(wboxes, l, t, W, H,
@@ -6380,11 +6519,9 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
                         counts[YOLO_CLASSES[c]] += 1
                     if len(samples) < 16 and vi % max(1, len(views) // 4) == 0:
                         samples.append((img, lbl, W, H))
-                    with _ylock:
-                        _yjob["done"] = _yjob.get("done", 0) + 1
-                        mi["done"] += 1
-            with _ylock:
-                _yjob["inflight"].pop(mid, None)
+                    bump(mi)
+            # inflight 的移除交给主线程和 maps+1 在同一把锁里做（见下），
+            # 否则中间会露出「图已移除、完成数没加」的窗口 → 百分比回跳
             if zpath and files_written:                # 本图收尾 → 整批追加进 ZIP
                 got = _yolo_zip_add(zpath, files_written, run)
                 files_written.clear()
@@ -6408,10 +6545,12 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
                 except Exception as e:                 # noqa: BLE001
                     with _ylock:
                         _yjob["failed"].append([mid, str(e)])
-                        _yjob["inflight"].pop(mid, None)
                     _yolo_log(f"{mid} 失败：{e}")
                     n_img, counts, samples = 0, {}, []
                 with _ylock:
+                    # 移除在跑图 + 完成数 +1 必须同一把锁内完成，否则轮询会
+                    # 撞上「已移除但没加」的中间态，百分比短暂回跳
+                    _yjob["inflight"].pop(mid, None)
                     _yjob["images"] = _yjob.get("images", 0) + n_img
                     for k2, v2 in counts.items():
                         _yjob["boxes"][k2] = _yjob["boxes"].get(k2, 0) + v2
@@ -6475,14 +6614,22 @@ def c_yolo_status() -> dict:
             # 只按整图算会 3~5 分钟才跳一格，像卡死
             frac = 0.0
             for mi in (_yjob.get("inflight") or {}).values():
-                t = mi.get("total") or 0
-                if t:
-                    frac += min(1.0, (mi.get("done") or 0) / t)
+                # 用图内历史峰值，不现场 done/total 重算：total 逐布局累加，
+                # 现场算会在新布局开始时从 1.0 掉回 0.5 → 整条进度回跳
+                f = mi.get("frac")
+                if f is None:                     # 兼容没有峰值字段的旧状态
+                    t = mi.get("total") or 0
+                    f = (mi.get("done") or 0) / t if t else 0.0
+                frac += min(1.0, max(0.0, float(f)))
             pct = (_yjob.get("maps", 0) + frac) / tm * 100.0
             pct = min(100.0, max(0.0, pct))
+            # 兜底：任何估算波动都不许让进度条往回走（多线程下最显眼）
+            if _yjob.get("running"):
+                pct = max(pct, float(_yjob.get("pct") or 0.0))
             if not _yjob.get("running") and not _yjob.get("error"):
                 pct = 100.0
-            d["pct"] = round(pct, 2)
+            _yjob["pct"] = round(pct, 2)
+            d["pct"] = _yjob["pct"]
         else:
             d["pct"] = 100.0 if (not _yjob.get("running")
                                  and _yjob.get("images")) else 0.0
@@ -6539,7 +6686,7 @@ def c_yolo_export(body: dict) -> dict:
     max_views = max(0, min(64, int(_mv))) if _mv not in (None, "") else 32
     # 并发线程数（2026-11-17 加）：同时合成几张地图。随机坐标由 seed 决定不受
     # 并发影响；线程多主要吃内存（每线程一张整图底图 + 纹理库）
-    workers = max(1, min(4, int(body.get("workers") or 3)))
+    workers = max(1, min(16, int(body.get("workers") or 4)))
     # 边导出边打包（2026-11-18）：每张图落盘即追加进 .exports/yolo/<轮次>.zip，
     # 导出结束 ZIP 已经就绪，省掉事后全量压缩那一趟
     auto_zip = bool(body.get("auto_zip"))
@@ -6656,7 +6803,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                   "/api/mob/export",
                   "/api/char/render", "/api/char/export",
                   "/api/map/export", "/api/map/imgsearch", "/api/export/clear-cache",
-                  "/api/yolo/export", "/api/yolo/stop"}
+                  "/api/yolo/export", "/api/yolo/stop",
+                  "/api/ppool/add"}
 
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
@@ -6665,6 +6813,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self._send_file(WEBUI / "cli.html", "text/html; charset=utf-8")
         elif path == "/api/state":
             self._api(c_state)
+        elif path == "/api/ppool/list":
+            self._api(c_ppool_list)
         elif path == "/api/ui":
             self._api(c_ui)
         elif path == "/api/job":
@@ -6810,6 +6960,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self._api(c_dmg_sets)
         elif path == "/api/dmg/export":
             self._api(c_dmg_export_to, str(b.get("set") or ""))
+        elif path == "/api/ppool/add":
+            self._api(c_ppool_add, b)
         elif path == "/api/char/export":
             self._api(c_char_export, b)
         elif path == "/api/map/export":
@@ -6969,7 +7121,7 @@ def _web_convert(names: list[str], force: bool) -> dict:
             if pool_todo:
                 _job["log"].append(
                     "接着预渲染玩家外观池（YOLO 导出每窗口读现成 PNG，"
-                    "不建的话导出会慢几十倍；约 40 秒）…")
+                    "不建的话导出会慢几十倍；500 套约 2~3 分钟）…")
                 try:
                     _player_pool_build(
                         log=lambda s: _job["log"].append(s),
