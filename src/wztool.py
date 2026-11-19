@@ -5657,7 +5657,7 @@ def c_clear_cache() -> dict:
 YOLO_CLASSES = ["mob", "boss", "drop", "player"]
 _yjob: dict = {"running": False, "error": "", "stage": "", "done": 0, "total": 0,
                "log": [], "out": "", "url": "", "images": 0, "maps": 0, "total_maps": 0,
-               "keepawake": "off", "inflight": {},
+               "keepawake": "off", "inflight": {}, "kind": "train",
                "boxes": {k: 0 for k in YOLO_CLASSES}, "failed": []}
 _ylock = threading.Lock()
 _ystop = threading.Event()
@@ -6203,6 +6203,45 @@ def _yolo_trainpack(run: Path, imgsz: str = "768", epochs: int = 100) -> None:
                                       newline="\r\n")
 
 
+_Y_VAL_README_TXT = """WzToolkit YOLO 验证集（独立 seed 合成，导出即得）
+================================================
+
+这是一套**独立**验证集：用与训练集完全不同的布局 seed 重新随机了怪物摆位、
+掉落、玩家外观和相机窗口相位，画面与训练集不重复。因此它的 mAP 才是可信的
+泛化指标，而不是把同分布图切一部分出来那种虚高数字。
+
+包内文件：
+  images\\val\\        验证图（分辨率与训练集导出设置一致）
+  labels\\val\\        同名 YOLO txt 标注（4 类：mob / boss / drop / player）
+  annotations.jsonl   每张图一行：所有框 + 怪物名 / 物品名
+  dataset.yaml        train / val 都指向 images/val（ultralytics 必须有 train 字段）
+  classes.txt         类别顺序（与 txt 第一列对应）
+  _preview.jpg        抽检拼图
+
+用法（训完后拿 best.pt 评估）：
+  yolo val model=train\\weights\\best.pt data=dataset.yaml imgsz=736
+  或 Python：
+    from ultralytics import YOLO
+    YOLO("best.pt").val(data="dataset.yaml", imgsz=736)
+
+imgsz 必须和训练时一致（看训练集包的 train.bat 顶部 IMGSZ），否则指标不可比。
+Kaggle 上把本目录作为第二个数据集挂进去，data 指向这里的 dataset.yaml 即可。
+"""
+
+
+def _yolo_valpack(run: Path, imgsz: str) -> None:
+    """验证集包：不像训练包那样带 train.bat（不训练），只给 dataset.yaml +
+    classes.txt + 说明。train 字段指回 val，避免 ultralytics 因空 train 报错。"""
+    (run / "classes.txt").write_text("\n".join(YOLO_CLASSES) + "\n", encoding="utf-8")
+    (run / "dataset.yaml").write_text(
+        f"path: {run.as_posix()}\ntrain: images/val\nval: images/val\n"
+        f"nc: {len(YOLO_CLASSES)}\nnames: {json.dumps(YOLO_CLASSES)}\n",
+        encoding="utf-8")
+    txt = _Y_VAL_README_TXT.replace("imgsz=736", f"imgsz={imgsz}")
+    (run / "验证集说明.txt").write_text(txt, encoding="utf-8-sig",
+                                       newline="\r\n")
+
+
 def _yolo_windows_query(mid: str, size: str = "", cls: bool = False) -> dict:
     """手动精调模式：给一张图按地面自动均布「建议相机窗口」+ VR 合法范围
     （都是预览图像素坐标）。
@@ -6283,7 +6322,12 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
               val_pct: int, flags: dict, out_root: Path,
               windows: dict | None = None, cover: bool = False,
               max_views: int = 0, li_off: int = 0, workers: int = 4,
-              auto_zip: bool = False, keepawake: bool = True) -> None:
+              auto_zip: bool = False, keepawake: bool = True,
+              val_only: bool = False) -> None:
+    # val_only（2026-11-19）：验证集专用——所有窗口写进 images/val，输出到独立
+    # 的 yolo-val 根目录。调用方传大 li_off 让 seed 与训练集错开，这样验证画面
+    # 是「重新随机摆位/重新采样相机」的独立样本，而不是同分布切分（后者 mAP
+    # 虚高，正是 2026-11-17 取消验证集的理由）。
     # li_off：布局序号偏移（补导第 N 套布局时用，seed 也随之错开不重复）
     # workers：并发线程数（2026-11-17 加）。**地图级并行**：每张图一条线程独立
     # 走「导出 → 逐布局/逐窗口合成（怪/掉落/玩家随机坐标）→ 落盘 + 标注」。
@@ -6404,8 +6448,9 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
             # train/val 按「整张地图」划分：同一张图的相邻窗口几乎一样，随机切
             # 窗口会泄漏、验证 mAP 虚高。用 id 哈希而不是 id%100 —— 怀旧服页名
             # 大量以 0000 结尾，取尾两位会整段整段落进同一侧
-            split_val = (int(hashlib.md5(mid.encode()).hexdigest()[:8], 16) % 100
-                         < val_pct) if mid.isdigit() else False
+            split_val = True if val_only else (
+                (int(hashlib.md5(mid.encode()).hexdigest()[:8], 16) % 100
+                 < val_pct) if mid.isdigit() else False)
             # 平滑进度：本图窗口 done/total 挂进 inflight，c_yolo_status 把各在跑图
             # 的完成比例加起来算总百分比（整图步进 1/339 太粗，进度条像卡住）
             mi = {"done": 0, "total": 0, "frac": 0.0}
@@ -6582,9 +6627,12 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
                 samples_all.extend(samples)
                 tot_img += n_img
                 tot_boxes += sum(counts.values())
-        # 训练包（classes/dataset.yaml/train.bat/说明）+ 抽检图
-        # IMGSZ 跟随本次导出分辨率，不要再写死
-        _yolo_trainpack(run, _yolo_train_imgsz(sizes))
+        # 训练包 / 验证集包（IMGSZ 跟随本次导出分辨率，不要写死）+ 抽检图
+        imgsz = _yolo_train_imgsz(sizes)
+        if val_only:
+            _yolo_valpack(run, imgsz)
+        else:
+            _yolo_trainpack(run, imgsz)
         _yolo_montage(samples_all, run / "_preview.jpg")
         url = _res_url(run / "_preview.jpg") if (run / "_preview.jpg").exists() else ""
         with _ylock:
@@ -6605,7 +6653,11 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
             except Exception:                      # noqa: BLE001
                 pass
         _yolo_log(f"完成：{tot_img} 张图 / {tot_boxes} 个框 → {run}")
-        _yolo_log("训练包就绪：双击包里的 train.bat 自动装环境并开始训练")
+        if val_only:
+            _yolo_log("验证集就绪：独立 seed 合成，与训练集画面不重复；"
+                      "用 dataset.yaml + best.pt 跑 yolo val 评估（见验证集说明.txt）")
+        else:
+            _yolo_log("训练包就绪：双击包里的 train.bat 自动装环境并开始训练")
     except Exception as e:                         # noqa: BLE001
         try:
             ann.close()
@@ -6720,7 +6772,7 @@ def c_yolo_export(body: dict) -> dict:
     with _ylock:
         _yjob.update(running=True, error="", stage="启动", done=0,
                      total=0, log=[], out="", url="", zip="", zipped=0,
-                     pct=0.0, inflight={}, keepawake="off",
+                     pct=0.0, inflight={}, keepawake="off", kind="train",
                      images=0, maps=0, total_maps=len(maps),
                      boxes={k: 0 for k in YOLO_CLASSES},
                      failed=[])
@@ -6732,6 +6784,54 @@ def c_yolo_export(body: dict) -> dict:
     return {"started": True, "maps": len(maps), "auto_zip": auto_zip,
             "keepawake": keepawake,
             "total": 0, "layouts": layouts, "sizes": sizes, "workers": workers}
+
+
+# 验证集布局序号从 9000 起：训练集 li 只在 0..8，seed 绝不重合，保证验证画面
+# 是重新随机摆位/重新采样相机的独立样本，而不是同分布切分。
+_Y_VAL_LI_OFF = 9000
+
+
+def c_yolo_export_val(body: dict) -> dict:
+    """一键导出独立验证集（用户 2026-11-19）。沿用导出配置的分辨率/类别/并发，
+    但布局固定 1 套、seed 从 _Y_VAL_LI_OFF 起、全部写 images/val、输出到
+    .exports/yolo-val/<时间戳>/。与训练导出共用 _yjob 进度与停止按钮。"""
+    maps = [str(m).strip() for m in (body.get("maps") or []) if str(m).strip()]
+    if not maps:
+        raise CliError("maps 必选：要拿哪些地图生成验证集", 2)
+    with _ylock:
+        if _yjob["running"]:
+            raise CliError("上一轮还在跑：先等它结束或点「停止」", 1)
+    mode = "cls" if body.get("cls") else "mod"
+    # 分辨率必须跟随导出配置（= 训练集分辨率），否则训后评估指标不可比
+    res = str(body.get("size") or "736x736")
+    try:
+        W, H = (int(x) for x in res.lower().split("x"))
+    except Exception:                              # noqa: BLE001
+        W, H = 736, 736
+    flags = {k: bool(body.get(k, True)) for k in ("mob", "boss", "drop", "player")}
+    if not any(flags.values()):
+        raise CliError("至少选一个类别", 2)
+    _vv = body.get("val_views")
+    val_views = max(0, min(64, int(_vv))) if _vv not in (None, "") else 8
+    workers = max(1, min(16, int(body.get("workers") or 4)))
+    keepawake = bool(body.get("keepawake", True))
+    auto_zip = bool(body.get("auto_zip"))
+    _ystop.clear()
+    with _ylock:
+        _yjob.update(running=True, error="", stage="启动", done=0,
+                     total=0, log=[], out="", url="", zip="", zipped=0,
+                     pct=0.0, inflight={}, keepawake="off", kind="val",
+                     images=0, maps=0, total_maps=len(maps),
+                     boxes={k: 0 for k in YOLO_CLASSES}, failed=[])
+    threading.Thread(
+        target=_yolo_run,
+        args=(maps, mode, 1, [(W, H)], 0, flags, EXPORTS / "yolo-val",
+              None, False, val_views, _Y_VAL_LI_OFF, workers,
+              auto_zip, keepawake, True),
+        daemon=True).start()
+    return {"started": True, "kind": "val", "maps": len(maps),
+            "size": f"{W}x{H}", "val_views": val_views,
+            "layouts": 1, "workers": workers, "out_root": str(EXPORTS / "yolo-val")}
 
 
 def c_yolo_stop() -> dict:
@@ -6826,7 +6926,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                   "/api/mob/export",
                   "/api/char/render", "/api/char/export",
                   "/api/map/export", "/api/map/imgsearch", "/api/export/clear-cache",
-                  "/api/yolo/export", "/api/yolo/stop",
+                  "/api/yolo/export", "/api/yolo/export-val", "/api/yolo/stop",
                   "/api/ppool/add"}
 
     def do_GET(self):
@@ -7013,6 +7113,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self._api(c_clear_cache)
         elif path == "/api/yolo/export":
             self._api(c_yolo_export, b)
+        elif path == "/api/yolo/export-val":
+            self._api(c_yolo_export_val, b)
         elif path == "/api/yolo/stop":
             self._api(c_yolo_stop)
         elif path in ("/api/state", "/api/job", "/api/mobs", "/api/maps",
