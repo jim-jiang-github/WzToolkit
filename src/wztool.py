@@ -5657,7 +5657,7 @@ def c_clear_cache() -> dict:
 YOLO_CLASSES = ["mob", "boss", "drop", "player"]
 _yjob: dict = {"running": False, "error": "", "stage": "", "done": 0, "total": 0,
                "log": [], "out": "", "url": "", "images": 0, "maps": 0, "total_maps": 0,
-               "keepawake": "off", "inflight": {}, "kind": "train",
+               "keepawake": "off", "inflight": {}, "kind": "train", "size": "",
                "boxes": {k: 0 for k in YOLO_CLASSES}, "failed": []}
 _ylock = threading.Lock()
 _ystop = threading.Event()
@@ -6400,6 +6400,7 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
             _yjob.update(running=True, error="", stage=f"并发×{workers} 渲染中",
                          done=0, total=0, images=0, maps=0, total_maps=len(maps),
                          boxes={k: 0 for k in YOLO_CLASSES}, failed=[],
+                         size=f"{sizes[0][0]}x{sizes[0][1]}",
                          out=str(run), url="", zip="", zipped=0, inflight={})
         samples_all: list = []
 
