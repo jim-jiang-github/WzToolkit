@@ -1595,8 +1595,9 @@ $("#ws-pop").onclick = (e) => e.stopPropagation();
 $("#ws-pick").onclick = (e) => { e.stopPropagation(); pickDir(); };
 $("#ws-cv").onclick = (e) => {
   e.stopPropagation();
-  if (CN_MISSING.length) convert(CN_MISSING);
-  else $("#ws-pop").hidden = false;   // 只有小地图库/伤害数字库缺 → 展开面板看明细
+  $("#ws-pop").hidden = false;   // 展开面板，进度条 / 日志看得见
+  // 缺 nx 也好、只缺怀旧服库也好，都交给后端一次补齐（空数组 = 缺什么补什么）
+  convert(CN_MISSING);
 };
 $("#ws-path").onclick = pickDir;
 let LIFE = new Set();  // 有怪（life 里有 mob）的地图 id
@@ -1750,9 +1751,12 @@ async function scan() {
 }
 
 async function convert(names) {
-  // 只转点名的 .nx（国服表格右上角「⬇ 转换缺失数据」传缺的那几项）
+  // 点名的 .nx（国服表格右上角「⬇ 转换缺失数据」传缺的那几项）。
+  // files 为空 ≠ 没事做：后端 /api/convert 收到空列表是「缺什么补什么」——
+  // 怀旧服小地图库 / 大图库（含客户端更新后的重建）/ 伤害数字库 /
+  // 玩家外观池没建好时一样会接着自动建。以前这里直接 return，导致
+  // 「nx 全齐、只缺库」时点按钮毫无反应（连请求都不发）。
   const files = Array.isArray(names) ? names : [];
-  if (!files.length) return;
   try {
     const d = await api("/api/convert", {
       method: "POST", headers: { "Content-Type": "application/json" },
@@ -4020,10 +4024,10 @@ async function exportWindow() {
 }
 
 $("#wz-table").addEventListener("click", (e) => {
-  const t = e.target;
-  if (t && t.id === "cn-cv-all"
-      && (CN_MISSING.length || CN_NEED_CLS || CN_NEED_WZJS || CN_NEED_DMG || CN_NEED_POOL))
-    convert(CN_MISSING);
+  const t = e.target.closest ? e.target.closest("button") : e.target;
+  // 按钮只在有缺失时才渲染；有没有活干交给后端判定（返回 started:false 会显示原因）。
+  // CN_MISSING 为空也必须发请求：只缺怀旧服库时后端要靠空列表触发建库/重建。
+  if (t && t.id === "cn-cv-all") convert(CN_MISSING);
   if (t && t.id === "wipe-go") wipeData();
 });
 // 页面打开时若后台已在跑（转换 / 小地图索引 / 兜底生成 / 怀旧服库 / 怀旧服大图库），直接把进度条接上
