@@ -1543,6 +1543,7 @@ def c_map_imgsearch(image: str) -> dict:
 
 CLS_MMIDX = CACHE / "minimap-cls"
 CLS_THUMBS_NPZ = CLS_MMIDX / "thumbs.npz"
+CLS_SIGVER = 2                              # 签名算法版本：2=底部视口签名（旧 1=整张 canvas）
 CLS_NAMES = CLS_MMIDX / "names.json"          # 地图名表缓存（带 json 包 mtime 戳）
 _clsjob: dict = {"running": False, "error": "", "done": 0, "total": 0, "stage": ""}
 _cls_lock = threading.Lock()
@@ -2535,19 +2536,31 @@ def _cls_build() -> None:
         _cls_lock.release()
 
 
-def _cls_thumb_one(mid: str):
-    g = cv2.imread(str(CLS_MMIDX / f"{mid}.png"), cv2.IMREAD_GRAYSCALE)
-    if g is None:
-        return None
+def _cls_view(g):
+    """canvas → 游戏里真正露出来的底部横条（宽:高≈2:1）。
+
+    怀旧服 Unity 版小地图是固定高度视口 + 底部对齐，高 canvas 上半截根本
+    不显示。签名和精排都只认这块，不然「画布 vs 整图」天然压分（勇士部落
+    实测整图只有 0.34，底部视口 0.93）。"""
+    h, w = g.shape
+    vh = min(h, max(40, int(round(w / 2))))
+    return g[h - vh:, :]
+
+
+def _cls_norm64(g):
     t = cv2.resize(g, (THUMB_PX, THUMB_PX),
                    interpolation=cv2.INTER_AREA).astype(np.float32)
     t -= t.mean()
     std = float(t.std())
-    if std >= 1e-3:
-        t = np.clip(t / std * 127.0, -127, 127)
-    else:
-        t = np.zeros_like(t)
-    return t.astype(np.int8)
+    return t / std if std > 1e-3 else t
+
+
+def _cls_thumb_one(mid: str):
+    g = cv2.imread(str(CLS_MMIDX / f"{mid}.png"), cv2.IMREAD_GRAYSCALE)
+    if g is None:
+        return None
+    t = _cls_norm64(_cls_view(g))
+    return np.clip(t * 127.0, -127, 127).astype(np.int8)
 
 
 def _cls_thumbs_build(progress: bool = False) -> None:
@@ -2573,7 +2586,8 @@ def _cls_thumbs_build(progress: bool = False) -> None:
         tmp = CLS_MMIDX / "thumbs.npz.tmp"
         with open(tmp, "wb") as f:
             np.savez_compressed(f, mids=np.array(kept), thumbs=arr[:len(kept)],
-                                stamp=np.float64(time.time()))
+                                stamp=np.float64(time.time()),
+                                sigver=np.int32(CLS_SIGVER))
         os.replace(tmp, CLS_THUMBS_NPZ)
         if progress:
             _clsjob["done"] = _clsjob["total"]
@@ -2594,85 +2608,126 @@ def _cls_thumbs_load():
     if st is not None and st["bundle_mtime"] == json.loads(
             (CLS_MMIDX / "index.meta.json").read_text(encoding="utf-8")).get("mtime"):
         return st["mids"], st["arr"]
+    meta = json.loads((CLS_MMIDX / "index.meta.json").read_text(encoding="utf-8"))
     try:
         with np.load(CLS_THUMBS_NPZ, allow_pickle=False) as z:
-            st = {"bundle_mtime": json.loads((CLS_MMIDX / "index.meta.json")
-                   .read_text(encoding="utf-8")).get("mtime"),
-                  "mids": z["mids"], "arr": z["thumbs"].astype(np.float32)}
+            ver = int(z.get("sigver", 1))       # 先读版本，别在 np.load 上下文里覆写文件
+            if ver == CLS_SIGVER:
+                st = {"bundle_mtime": meta.get("mtime"),
+                      "mids": z["mids"], "arr": z["thumbs"].astype(np.float32)}
     except Exception:                        # noqa: BLE001
         return None
+    if ver != CLS_SIGVER:                     # 换了签名算法：重算（约 1 秒）
+        _cls_thumbs_build()
+        return _cls_thumbs_load()
     _cls_thumbs["state"] = st
     return st["mids"], st["arr"]
 
 
-def _cls_score_one(qg, cg):
-    """查询图 vs 一张怀旧服 canvas：多尺度双向匹配（等比尺度，粗排用）。
-
-    游戏里显示倍率不固定（勇士部落东入口实测 ~1.5×，面板还会裁边），和现代版
-    「单尺度+长宽比硬淘汰」不同：这里以面积比 f0 为基准扫 ±倍率，双向模板匹配
-    取最高分。返回 (score, canvas 相对查询图的缩放倍数)。"""
-    qh, qw = qg.shape
-    ch, cw = cg.shape
-    if qh < 8 or qw < 8 or ch < 8 or cw < 8:
-        return None
-    f0 = math.sqrt((qw * qh) / float(cw * ch))
-    best = (-1.0, 1.0)
-    for mult in (0.5, 0.7, 0.85, 1.0, 1.15, 1.3, 1.5, 1.75, 2.0, 2.5):
-        r, f = _cls_match_at(qg, cg, f0 * mult, f0 * mult)
-        if r is not None and r > best[0]:
-            best = (r, f)
-    return best if best[0] > 0 else None
+_CLS_SCALES_COARSE = (0.7, 0.85, 1.0, 1.15, 1.3, 1.5)
+_CLS_SCALES_FINE = (0.7, 0.8, 0.9, 0.95, 1.0, 1.05, 1.1, 1.2, 1.3, 1.5)
 
 
-def _cls_score_aniso(qg, cg):
-    """精排：在各等比尺度附近允许 ±8% 的各向异性缩放。
+def _cls_qcrops(qg, q=None):
+    """查询图候选窗口：纯地形画布直接用；整窗/整屏截图按 2:1 滑窗找画布。
 
-    实测游戏内小地图不是严格等比——面板把 canvas 塞进窗口时横向多裁/纵向少裁
-    会带 ~4% 的纵横比偏差，等比网格恰好会跨过最佳对齐点（东入口两张截图在纯
-    等比下只有 0.45，各向异性网格直接拉回 0.75）。粗排用 _cls_score_one，只有
-    前几名才值得花这份算力。"""
-    qh, qw = qg.shape
-    ch, cw = cg.shape
-    if qh < 8 or qw < 8 or ch < 8 or cw < 8:
-        return None
-    f0 = math.sqrt((qw * qh) / float(cw * ch))
-    best = (-1.0, 1.0)
-    for gm in (0.5, 0.7, 0.85, 1.0, 1.15, 1.3, 1.5, 1.75, 2.0, 2.5):
-        gf = f0 * gm
-        for dx in (-0.08, -0.04, 0, 0.04, 0.08):
-            for dy in (-0.08, -0.04, 0, 0.04, 0.08):
-                r, f = _cls_match_at(qg, cg, gf * (1 + dx), gf * (1 + dy))
-                if r is not None and r > best[0]:
-                    best = (r, f)
-    return best if best[0] > 0 else None
+    带蓝框的整窗截图先按框线定位 canvas 行，再在行内试几个内缩量——
+    蓝框内还有渐变/背板条，直接整行拿来比会把 0.93 压到 0.7。"""
+    h, w = qg.shape
+    if w / h > 1.4:
+        return [qg]
+    out = []
+    if q is not None and q.ndim == 3:
+        # 窗框蓝线 BGR(153,119,85)：相邻两线最大间隔就是 canvas 行
+        d = np.max(np.abs(q.astype(np.int16) - np.array([153, 119, 85])), axis=2)
+        m = d < 18
+        rows = np.where(m.sum(1) >= w * 0.45)[0]
+        cols = np.where(m.sum(0) >= h * 0.25)[0]
+        if len(rows) >= 4 and len(cols) >= 2:
+            gaps = np.diff(rows)
+            i = int(np.argmax(gaps))
+            if gaps[i] >= 40:
+                y0, y1 = int(rows[i]) + 1, int(rows[i + 1])
+                x0, x1 = int(cols[0]) + 1, int(cols[-1])
+                iw, ih = x1 - x0, y1 - y0
+                if ih >= 60 and iw >= 120:
+                    seen = set()
+                    for xm in (0, round(iw * 0.03), round(iw * 0.05)):
+                        for xr in (0, round(iw * 0.03)):
+                            for ym in (0, round(ih * 0.07), round(ih * 0.09)):
+                                for yr in (0, round(ih * 0.06), round(ih * 0.09)):
+                                    key = (y0 + ym, y1 - yr, x0 + xm, x1 - xr)
+                                    if key in seen:
+                                        continue
+                                    seen.add(key)
+                                    c = qg[key[0]:key[1], key[2]:key[3]]
+                                    if c.shape[0] >= 60 and c.shape[1] >= 120:
+                                        out.append(c)
+    if out:
+        return out
+    out = [qg]
+    for frac in (0.35, 0.45, 0.55, 0.65):
+        ch = int(h * frac)
+        if ch < 8:
+            continue
+        step = max(8, ch // 6)
+        for y in range(0, h - ch + 1, step):
+            out.append(qg[y:y + ch, :])
+    return out
 
 
 def _cls_match_at(qg, cg, fx, fy):
-    """canvas 按 (fx, fy) 缩放后与查询图双向模板匹配；落不进任一方向的尺度
-    （一边大一边小，无法整窗对齐）返回 (None, f)。"""
+    """canvas 按 (fx, fy) 缩放后与查询图双向模板匹配。
+
+    fx/fy 独立扫：游戏视口是「横向接近 1:1、纵向裁到 ~100px」，以面积比
+    推单一等比尺度会刚好跨过最佳点（勇士部落 0.93 → 0.34）。"""
     qh, qw = qg.shape
     ch, cw = cg.shape
     nw = max(8, int(round(cw * fx)))
     nh = max(8, int(round(ch * fy)))
     interp = cv2.INTER_AREA if fx < 1 and fy < 1 else cv2.INTER_LINEAR
-    c2 = cv2.resize(cg, (nw, nh), interpolation=interp)
     try:
-        if nw <= qw and nh <= qh:              # canvas 缩进查询图里
-            r = float(cv2.matchTemplate(qg, c2, cv2.TM_CCOEFF_NORMED).max())
-        elif nw >= qw and nh >= qh:           # 查询图是 canvas 的一部分
-            r = float(cv2.matchTemplate(c2, qg, cv2.TM_CCOEFF_NORMED).max())
-        else:
-            return None, fx
-        return r, (fx + fy) / 2
+        c2 = cv2.resize(cg, (nw, nh), interpolation=interp)
+        if nw >= qw and nh >= qh:             # 查询画布是 canvas 的一部分（常态）
+            return float(cv2.matchTemplate(c2, qg, cv2.TM_CCOEFF_NORMED).max())
+        if nw <= qw and nh <= qh:             # 反过来：小 canvas 落进大查询图
+            return float(cv2.matchTemplate(qg, c2, cv2.TM_CCOEFF_NORMED).max())
     except cv2.error:
-        return None, fx
+        pass
+    return -1.0
+
+
+def _cls_score_one(qg, cg, qcrops=None, fine=False):
+    """查询画布 vs 一张怀旧服 canvas：x/y 独立多尺度，取最高 NCC。
+
+    低信息 canvas（alpha 覆盖率极低的窄条）会把纯色区匹配成 1.0，按灰度
+    标准差滤掉（102000000 std≈68，误报 101010103 std≈14）。"""
+    if qg.shape[0] < 8 or qg.shape[1] < 8 or cg.shape[0] < 8 or cg.shape[1] < 8:
+        return None
+    if float(cg.std()) < 20:
+        return None
+    qcrops = qcrops or [qg]
+    best, bf = -1.0, 1.0
+    for crop in qcrops:
+        for fx in (_CLS_SCALES_FINE if fine else _CLS_SCALES_COARSE):
+            for fy in (_CLS_SCALES_FINE if fine else _CLS_SCALES_COARSE):
+                r = _cls_match_at(crop, cg, fx, fy)
+                if r > best:
+                    best, bf = r, (fx + fy) / 2
+    return (best, bf) if best > 0 else None
+
+
+def _cls_score_aniso(qg, cg, qcrops=None):
+    """精排别名：更密的 x/y 独立尺度网格（保留旧调用点语义）。"""
+    return _cls_score_one(qg, cg, qcrops, fine=True)
 
 
 def c_cls_imgsearch(image: str) -> dict:
-    """怀旧服截图找图：.cache\\minimap-cls 的 canvas 三级匹配。
+    """怀旧服截图找图：拿查询图的「地形画布」和 bundle canvas 的底部视口比。
 
-    粗筛（64×64 签名）→ 等比多尺度粗排 → 前 15 名各向异性精排。
-    整窗截图（带 UI 的大图）先按宽度降到 700px 以内，否则 matchTemplate 要跑分钟级。"""
+    游戏只显示 canvas 底部约 100px（固定视口、底部对齐），所以签名库和精排
+    都按这块来；x/y 独立多尺度对齐。整窗/整屏截图自动滑窗找画布区域。
+    粗筛（底部 2:1 的 64×64 签名）→ 多尺度粗排 → 前 15 名密网格精排。"""
     if cv2 is None or np is None:
         raise CliError("缺依赖：先跑 python scripts\\deps.py（依赖装在 .pylibs\\ 里）", 1)
     if _cls_w_dir() is None:
@@ -2695,21 +2750,24 @@ def c_cls_imgsearch(image: str) -> dict:
         q = cv2.resize(q, (560, max(8, int(round(q.shape[0] * s)))),
                        interpolation=cv2.INTER_AREA)
     qg = cv2.cvtColor(q, cv2.COLOR_BGR2GRAY)
-    q64 = cv2.resize(qg, (THUMB_PX, THUMB_PX),
-                     interpolation=cv2.INTER_AREA).astype(np.float32)
-    q64 -= q64.mean()
-    qn = float(q64.std())
+    qcrops = _cls_qcrops(qg, q)
+    qsig = np.stack([_cls_norm64(c).reshape(-1) for c in qcrops])
+    qn = float(np.abs(qsig[0]).max())
     if qn < 1e-3:
         raise CliError("截图几乎是纯色（没有可识别的地形），换一张小地图截图", 2)
-    q64 /= qn
-    coarse = arr.reshape(len(mids), -1) @ q64.reshape(-1)
+    # 粗筛：签名库已经是「底部游戏视口」，查整窗时滑窗取最像的一块
+    mat = arr.reshape(len(mids), -1) @ qsig.T
+    coarse = mat.max(axis=1)
+    crops_of = {str(mids[i]): [int(j) for j in np.argsort(mat[i])[::-1][:5]]
+                for i in range(len(mids))}
     cand_mids = [str(mids[i]) for i in np.argsort(coarse)[::-1][:60]]
 
     def rough(mid: str):
         cg = cv2.imread(str(CLS_MMIDX / f"{mid}.png"), cv2.IMREAD_GRAYSCALE)
         if cg is None:
             return None
-        r = _cls_score_one(qg, cg)
+        crop = qcrops[crops_of[mid][0]]
+        r = _cls_score_one(crop, cg, [crop])
         return None if not r else [r[0], r[1], mid]
 
     with ThreadPoolExecutor(max_workers=8) as ex:
@@ -2721,7 +2779,13 @@ def c_cls_imgsearch(image: str) -> dict:
         cg = cv2.imread(str(CLS_MMIDX / f"{mid}.png"), cv2.IMREAD_GRAYSCALE)
         if cg is None:
             return None
-        r = _cls_score_aniso(qg, cg)
+        best = None
+        for ci in crops_of[mid][:5]:           # 粗筛只选一个内缩量容易差 0.18，前 5 个都试
+            crop = qcrops[ci]
+            r = _cls_score_aniso(crop, cg, [crop])
+            if r and (best is None or r[0] > best[0]):
+                best = r
+        r = best
         if not r:
             return None
         for c in s1:                           # 粗排分数保底（aniso 缺网的尺度不至于丢分）

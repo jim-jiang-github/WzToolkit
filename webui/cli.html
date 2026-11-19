@@ -1403,7 +1403,7 @@ let IMGSRC = "mod";     // 数据源：mod = 现代版库，cls = 怀旧服 canv
 
 function imgPopHTML() {
   return `
-    <div class="optgrp">截图找地图：在游戏里截一张<b>小地图</b>（整窗截图也行）</div>
+    <div class="optgrp">截图找地图：在游戏里截一张<b>小地图地形画布</b>（带窗框的整窗截图也行，会自动定位）</div>
     <div class="row" style="margin:0 0 6px;align-items:center">
       <span class="muted" style="font-size:11.5px;margin-right:6px">数据源</span>
       <button class="mini" id="is-src-mod">现代版</button>
@@ -1473,7 +1473,7 @@ async function imgDoSearch(seq, pop) {
     IMGT0 = 0;
     const weak = IMGSRC === "cls" && d.results.length && d.results[0].score < 0.6;
     st.textContent = d.results.length
-      ? (weak ? "最像的是这张，但分数偏低（<0.6）——截图最好只截小地图面板本身" : "")
+      ? (weak ? "最像的是这张，但分数偏低（<0.6）——尽量只截地形画布，别带窗框/地名条" : "")
       : "没找到相似的地图";
     out.innerHTML = d.results.map((r) => {
       const isCls = IMGSRC === "cls";
