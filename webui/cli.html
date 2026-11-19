@@ -527,17 +527,22 @@
   td { white-space: nowrap; }
   .flexline { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
   /* 游戏内小地图标记（HUD 上叠加，经典版素材 = MapHelper.img/minimap 的客户端
-     bundle 精灵：portal 8×8 / npc 4×7，客户端画法 draw(pos-(宽/2,0))：
-     横向居中、顶边对准坐标；经典版没有怪物/玩家标记（那是现代版才有的） */
+     bundle 精灵：portal 8×8 / npc 4×7 / user 6×6，客户端画法
+     draw(pos-(宽/2,0))：横向居中、顶边对准坐标）。玩家点对应 UIMiniMap.prefab
+     里 Canvas/LayerMyUser 层 —— 怀旧服 Unity 版确实有这层（不是现代版才有）。 */
   .mmd { position: absolute; transform: translateX(-50%); pointer-events: auto;
          image-rendering: pixelated; }
   .mmd.portal { width: 8px; height: 8px; cursor: pointer; }
   .mmd.portal:hover { filter: brightness(1.5) drop-shadow(0 0 3px #fffa); }
   .mmd.npc { width: 4px; height: 7px; cursor: help; }
+  .mmd.user { width: 6px; height: 6px; pointer-events: none; z-index: 2;
+              filter: drop-shadow(0 0 2px #000); }
   /* 经典版小地图窗口（怀旧服客户端样式，素材 = webui/assets/minimap/cls/，
      从游戏内截图 1:1 抠出：白底标题栏黑字「小地图」+ 蓝−/灰+/橙大地图按钮、
      浅蓝名字条 + 太阳图章、深蓝描边 canvas 框、渐变底条）。
-     布局：顶条 20px + 名字条 46px + canvas 行(ch+17) + 底条 14px；
+     布局：顶条 20px + 名字条 46px + canvas 行 + 底条 14px；
+     canvas 行经典版 = 前置15(蓝线1+渐变5+背板9) + canvas + 2，
+     怀旧服 bundle = 前置6(蓝线1+渐变5) + canvas + 4（没有那 9px 黑背板）；
      最右 1px = 半透明阴影列（游戏截图 x143 实测 ~50% 黑，盖在场景上）。 */
   .mm-hud { position: absolute; z-index: 5; cursor: move; touch-action: none; user-select: none;
             display: flex; flex-direction: column; }
@@ -1150,6 +1155,7 @@ function applyView() {
   if (!sel || !VIEWPOS) return;
   sel.style.transform = `translate3d(${-VIEWPOS.x}px, ${-VIEWPOS.y}px, 0)`;
   updateBacks();   // 背景是屏幕空间层：镜头动了就按新焦点重算位置
+  updateMmUser();  // 玩家黄点 = 当前视窗位置，跟着镜头实时走
 }
 function vpClamp() {
   const sel = $("#mapsel");
@@ -3740,18 +3746,54 @@ function mmFrame(mm, street, name) {
   // 窗口 x0..142 宽 143 + 最右 1px 半透明阴影列）：
   //   窗宽 = max(143, 58+max(名宽)+10, canvas宽+16)
   //   canvas x = max(10, winW/2-cw/2)（右边距比左边距小，客户端公式如此）
-  //   canvas 行 = 顶蓝线1 + 浅色渐变5 + 背板9 + canvas + 背板2 = viewH+17
-  // bundle 源由后端给 view_h/crop_y：客户端固定视口高度、图像底部对齐裁切。
+  // 客户端 UIMiniMap.prefab 的 canvas 挂在运行时 RectMask2D 下；逐像素量游戏
+  // 截图：canvas 行前置只有 6px（蓝线1+渐变5），没有经典版的 9px 黑背板，
+  // 底部 4px。旧实现用 top:15 + viewH:101，等于把 9px 黑背板算进 canvas 行，
+  // 顶部 9 行地形被裁掉（「小地图上部分没掉了」）。后端给 cv_top/cv_bottom/
+  // view_h/crop_y：窗口总高不变，把 9px 黑背板换成 9px 地形。
   const cw = mm.cw, vh = mm.view_h || mm.ch;
   const winW = Math.max(143, 58 + Math.max(mmTextW(street), mmTextW(name)), cw + 16);
   const ox = Math.max(10, Math.floor(winW / 2 - cw / 2));
-  const cvH = vh + 17;
-  return { winW, winH: 20 + 46 + cvH + 14, cvH, ox, viewH: vh, cropY: mm.crop_y || 0 };
+  const top = mm.cv_top != null ? mm.cv_top : 15;
+  const bottom = mm.cv_bottom != null ? mm.cv_bottom : 2;
+  const cvH = top + vh + bottom;
+  return { winW, winH: 20 + 46 + cvH + 14, cvH, ox, viewH: vh,
+           cropY: mm.crop_y || 0, top };
 }
 const MMHUD = {
   // 位置 = 客户端 PosMINIMAP：默认左上 (0,0)，拖动后记住（不提供下拉设置）
   pos: JSON.parse(localStorage.getItem("wt_mm_pos") || "null"),
 };
+let MMDATA = null;      // 当前小地图 payload（玩家点换算参数）
+
+/* 玩家黄点 = 客户端 UIMiniMap.prefab 的 Canvas/LayerMyUser 层。
+   客户端 draw_movable_markers() 公式：
+       (player_pos + center_offset) / 2^mag - sprite_offset + map_draw_origin
+   这里 player_pos 取 1366×768 游戏视窗中心的世界坐标（= 用户说的「当前视窗
+   位置」），再套用后端 px() 同款的 bundle 缩放 sx/sy 并扣掉底部对齐裁切
+   crop_y。拖动/滚轮平移画布 → vpClamp() → applyView() → 这里实时重摆。 */
+function updateMmUser() {
+  const el = $("#mm-user"), mm = MMDATA;
+  if (!el || !mm || !mapData || !VIEWPOS || !mapData.overlay) return;
+  const ov = mapData.overlay;
+  const wx = ov.minx + VIEWPOS.x + VPW / 2;
+  const wy = ov.miny + VIEWPOS.y + VPH / 2;
+  const cx = +mm.center_x || 0, cy = +mm.center_y || 0;
+  const s = +mm.scale || 1;
+  const x = (wx + cx) / s * (+mm.sx || 1);
+  const y = (wy + cy) / s * (+mm.sy || 1) - (+mm.crop_y || 0);
+  const vh = mm.view_h || mm.ch;
+  // 客户端 RectMask2D 会把视口外的点裁掉；工具里为了「拖动画布时小地图
+  // 一定有反馈」，超出可见区时把黄点贴到视口边缘（tooltip 仍给真实坐标）。
+  const vx = Math.max(2, Math.min(x, mm.cw - 2));
+  const vy = Math.max(2, Math.min(y, vh - 2));
+  const outside = x < 0 || x > mm.cw || y < 0 || y > vh;
+  el.style.left = vx.toFixed(1) + "px";
+  el.style.top = vy.toFixed(1) + "px";
+  el.style.visibility = "visible";
+  el.title = `当前视窗 / 人物位置：世界 (${Math.round(wx)}, ${Math.round(wy)})`
+           + (outside ? "（已超出小地图视口，贴边显示）" : "");
+}
 function mmHudHTML(d) {
   const mm = d.minimap;
   const street = d.street_name || "", name = d.name || "";
@@ -3764,7 +3806,11 @@ function mmHudHTML(d) {
        data-tm="${p.tm}" title="传送门 → ${p.tmn || p.tm || "?"}（点击进入）" alt="">`).join("")
     + mm.npcs.map((n) =>
     `<img class="mmd npc" data-t="n" src="${MMCLS}marks/npc.png" style="left:${n.x}px;top:${n.y}px"
-       title="NPC ${n.id}" alt="">`).join("");
+       title="NPC ${n.id}" alt="">`).join("")
+    // 玩家点 = 客户端 UIMiniMap.prefab 的 Canvas/LayerMyUser；位置由
+    // updateMmUser() 按当前 1366×768 视窗中心实时算（拖动画布即跟着走）。
+    + `<img class="mmd user" id="mm-user" src="${MMCLS}marks/user.png"
+       style="left:0;top:0;visibility:hidden" title="当前视窗 / 人物位置" alt="">`;
   return `<div class="mm-hud" id="mm-hud" hidden data-p="on" data-n="on"
       style="width:${g.winW}px;height:${g.winH}px"
       title="${street} ${name}｜拖动可移动（= 客户端PosMINIMAP设置），双击回到 (0,0)">
@@ -3779,7 +3825,7 @@ function mmHudHTML(d) {
       ${mm.auto ? '<span class="hud-auto" title="源数据没有小地图，这张是工具自动生成的：黑底无背景，只标传送点">自动生成</span>' : ""}
     </div>
     <div class="mm-cvrow" style="height:${g.cvH}px">
-      <div class="mm-inner" style="left:${g.ox}px;top:15px;width:${mm.cw}px;height:${g.viewH}px;overflow:hidden">
+      <div class="mm-inner" style="left:${g.ox}px;top:${g.top}px;width:${mm.cw}px;height:${g.viewH}px;overflow:hidden">
         <img class="mm-img" src="${mm.url}" style="position:absolute;left:0;top:${-g.cropY}px;width:${mm.cw}px;max-width:none;height:auto" alt="minimap">${marks}
       </div>
     </div>
@@ -3799,8 +3845,10 @@ function mmHudPlace() {
 }
 function bindMmHud(d) {
   if (!d.minimap || !$("#mm-hud")) return;
+  MMDATA = d.minimap;
   const hud = $("#mm-hud"), wrap = $("#vpframe");
   mmHudPlace();
+  updateMmUser();
   // 拖动 = 改 PosMINIMAP；松手记住位置（客户端也是拖完才写设置）
   hud.onmousedown = (e) => {
     if (e.button !== 0 || e.target.classList.contains("mmd")
@@ -3840,7 +3888,7 @@ function bindMmHud(d) {
 }
 
 async function mapLoad(id, preview, cls) {
-  if (mapRef && mapRef.id !== id) VIEWPOS = null;   // 换图：窗口回地图正中
+  if (mapRef && mapRef.id !== id) { VIEWPOS = null; MMDATA = null; }   // 换图：窗口回地图正中
   // 显示设置（OPTS）持久化，换图不再重置；预览图永远不带怪物合成 —— 页面显示
   // 用纯前端怪物叠加层，勾「显示怪物」只是显隐，不触发服务端重渲（不闪黑）
   mapRef = { id, preview, cls: !!cls };

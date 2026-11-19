@@ -5122,8 +5122,12 @@ def _minimap_payload(outdir: Path, root: Path, mj: dict, meta: dict) -> dict | N
             cw, ch = _Img.open(canvas).size
         except Exception:                       # noqa: BLE001
             cw, ch = nx_cw, nx_ch
-        # 客户端 canvas 视口约 100px 高、底部对齐；高图只露下半截。
-        view_h = min(ch, 101)
+        # 客户端 UIMiniMap.prefab：canvas 挂在运行时设尺寸的 Mask(RectMask2D) 下，
+        # 窗口 chrome = 顶蓝线1 + 渐变5 + canvas + 底4，中间没有经典版那 9px
+        # 黑背板（旧实现把背板算进 canvas 行，于是把可视区压成 101px、切掉了
+        # 顶部 9 行地形，就是「小地图上部分没掉了」）。逐像素量游戏内 102000000
+        # 截图：canvas 可视区 = 108px 地形。画布底部对齐，高图只露最下面 108 行。
+        view_h = min(ch, 108)
         crop_y = ch - view_h
         sx = cw / nx_cw if nx_cw else 1.0
         sy = ch / nx_ch if nx_ch else 1.0
@@ -5171,6 +5175,11 @@ def _minimap_payload(outdir: Path, root: Path, mj: dict, meta: dict) -> dict | N
             "img_file": str(canvas),
             "src": "bundle" if use_bundle else ("auto" if auto else "nx"),
             "view_h": view_h or ch, "crop_y": crop_y,
+            # bundle 的 canvas 行没有经典版 9px 黑背板：前置只有 6px、底部 4px
+            "cv_top": 6 if use_bundle else 15,
+            "cv_bottom": 4 if use_bundle else 2,
+            # 世界坐标 → canvas 像素的缩放（黄点/视窗联动用，与 px() 同款）
+            "sx": sx, "sy": sy,
             "w": mm.get("w"), "h": mm.get("h"),
             "cw": cw, "ch": ch,
             "center_x": mm.get("centerX"), "center_y": mm.get("centerY"),
@@ -5489,13 +5498,16 @@ def _map_export_inner(ws: Path, mid: str, preview: bool, mobs: bool, density: in
     return result
 
 
-def _cls_window(img: "Image", street: str = "", name: str = "") -> "Image":
+def _cls_window(img: "Image", street: str = "", name: str = "",
+                cv_top: int = 15, cv_bottom: int = 2) -> "Image":
     """合成经典版小地图窗口（怀旧服客户端样式，素材从游戏内截图 1:1 抠出）。
 
     结构（101030400 游戏截图 + canvas 127×134 模板匹配 err1.9 实测）：
     白底标题栏(20px) → 浅蓝名字条(46px，太阳图章+黑字，底 3 行浅色渐变) →
-    canvas 行(ch+17：顶蓝线1 + 浅色渐变5 + 背板9 + canvas + 背板2) →
-    渐变底条(14px)；最右另有 1px 半透明阴影列(~50% 黑)。
+    canvas 行 → 渐变底条(14px)；最右另有 1px 半透明阴影列(~50% 黑)。
+    canvas 行经典版 = cv_top15(蓝线1+渐变5+背板9) + canvas + 2；
+    怀旧服 bundle = cv_top6(蓝线1+渐变5，无 9px 黑背板) + canvas + 4 ——
+    逐像素量游戏截图 canvas 可视区 108px，后端 payload 给 cv_top/cv_bottom。
       window_width = max(143, 48+max(区域名宽,地图名宽)+10, canvas宽+16)
       canvas_x     = max(10, (window_width-canvas宽)/2)   # 右边距比左边距小
     左外沿 4 列 = 浅灰184|灰线102|白|蓝线（各带同位）；右缘 2 列 = 蓝线|白。
@@ -5521,7 +5533,7 @@ def _cls_window(img: "Image", street: str = "", name: str = "") -> "Image":
 
     winW = int(max(143, 48 + max(tw(street), tw(name)) + 10, cw + 16))
     ox = max(10, (winW - cw) // 2)
-    rowh = chh + 17                             # 顶蓝线1 + 渐变5 + 背板9 + 内容 + 背板2
+    rowh = cv_top + chh + cv_bottom            # 前置装饰 + canvas + 底部背板
     winH = 20 + 46 + rowh + 14
     win = Image.new("RGBA", (winW + 1, winH), (0, 0, 0, 0))   # +1 = 右侧阴影列
     # 顶条：左段贴左、右段贴右（71px，已去掉烤进场景的最右列）、中间补渐变
@@ -5553,7 +5565,7 @@ def _cls_window(img: "Image", street: str = "", name: str = "") -> "Image":
     _edge_cols(d, winW, 0, 45)                # 左外沿 4 列 + 右缘 2 列
     win.alpha_composite(nb, (0, 20))
     # canvas 行：背板(黑~65% 半透明)铺满内窗 → 顶蓝线 → 5px 浅色渐变 →
-    # 左右同位边列 → canvas 1:1 @ (ox,15)
+    # 左右同位边列 → canvas 1:1 @ (ox, cv_top)；bundle 模式 cv_top=6（无 9px 背板）
     row = Image.new("RGBA", (winW, rowh), (0, 0, 0, 0))
     d = ImageDraw.Draw(row)
     d.rectangle([7, 6, winW - 4, rowh - 1], fill=(0, 0, 0, 166))
@@ -5564,7 +5576,7 @@ def _cls_window(img: "Image", street: str = "", name: str = "") -> "Image":
     for x in (4, 5, 6):                       # 左白衬条（蓝线/渐变行除外）
         d.line([(x, 6), (x, rowh - 1)], fill=(255, 255, 255, 255))
     _edge_cols(d, winW, 0, rowh - 1)
-    row.alpha_composite(img, (ox, 15))
+    row.alpha_composite(img, (ox, cv_top))
     win.alpha_composite(row, (0, 66))
     # 底条（143×14 素材 = 游戏截图 y248..261 1:1，含左右圆角；宽窗整体拉伸）
     win.alpha_composite(Image.open(C / "bottom.png").convert("RGBA").resize((winW, 14)), (0, winH - 14))
@@ -5608,7 +5620,8 @@ def _minimap_composite(export: dict, out: Path, zoom: int = 2) -> Path:
         mark("npc", n["x"], n["y"])
     for p in mm.get("portals", []):
         mark("portal", p["x"], p["y"])
-    win = _cls_window(img, export.get("street_name", ""), export.get("name", ""))
+    win = _cls_window(img, export.get("street_name", ""), export.get("name", ""),
+                      int(mm.get("cv_top", 15)), int(mm.get("cv_bottom", 2)))
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
     if zoom > 1:
