@@ -6034,13 +6034,13 @@ _Y_TRAIN_BAT = r"""@echo off
 rem ============================================================
 rem  WzToolkit YOLO 训练包 —— 双击即训
 rem  自动：装 Python（没有就下载便携版）- 装 ultralytics/PyTorch - 开始训练
-rem  改轮数/分辨率：右键编辑本文件，改下面 EPOCHS / IMGSZ 两行
+rem  IMGSZ 已按本次导出分辨率生成；轮数默认 100，可右键编辑本文件改 EPOCHS
 rem ============================================================
 setlocal
 cd /d "%~dp0"
 
-set "EPOCHS=100"
-set "IMGSZ=1280"
+set "EPOCHS={{EPOCHS}}"
+set "IMGSZ={{IMGSZ}}"
 
 rem ---- [1/4] Python：优先包内便携版，其次系统 python，都没有就下载 ----
 set "PYEXE="
@@ -6100,11 +6100,9 @@ if not defined BASE set "BASE=yolo11s.pt"
 echo [4/4] 基座权重：%BASE%
 
 rem ---- [4/4] 训练（结果输出到 train\；重复运行存 train2\、train3\…，不覆盖） ----
+rem 分辨率严格跟随导出设置（IMGSZ 见文件顶部）；CPU 训练很慢，内存不足时自己调小
 set "BATCH=-1"
-if not "%GPU%"=="1" (
-    set "IMGSZ=768"
-    set "BATCH=8"
-)
+if not "%GPU%"=="1" set "BATCH=8"
 echo [4/4] 开始训练：%EPOCHS% 轮，分辨率 %IMGSZ%，结果输出到 train\ ...
 rem 注意1：ultralytics 新版没有 __main__，python -m 跑不了，必须走 YOLO API
 rem 注意2：project='.' 会被 ultralytics 忽略退回 runs\detect\，必须传绝对路径
@@ -6151,15 +6149,37 @@ _Y_README_TXT = """WzToolkit YOLO 训练包（导出即得，双击即训）
 
 结果：train\\weights\\best.pt（最优权重）、train\\results.png（loss/mAP 曲线）。
 重跑：直接再双击，新一轮结果存到 train2\\、train3\\……不会覆盖旧结果。
-改参：右键 train.bat → 编辑，改 EPOCHS（轮数）/ IMGSZ（分辨率）。
+改参：右键 train.bat → 编辑，改 EPOCHS（轮数）。IMGSZ 已按导出分辨率预置，一般不用动。
 整个包（含 .pyruntime）可以拷到任何 Windows 机器直接双击训练。
 """
 
 
-def _yolo_trainpack(run: Path) -> None:
+def _yolo_train_imgsz(sizes) -> str:
+    """把导出窗口尺寸换算成 ultralytics 的 imgsz 表达式（写进 train.bat）。
+
+    方形（736x736）→ 单整数 736，训练零缩放；长方形（1366x768）→ [h, w]
+    列表，两边取 32 的整数倍（YOLO stride 要求，1366x768 → [768,1344]）。
+    多种尺寸混导时取各边最大值，保证不丢细节。写死 1280 会让 736 导出被
+    二次缩放，这是 2026-11-19 用户报的「训练脚本和导出配置对不上」。"""
+    wh = [(int(w), int(h)) for (w, h) in (sizes or []) if int(w) > 0 and int(h) > 0]
+    if not wh:
+        return "768"
+    w = max(x for x, _ in wh)
+    h = max(y for _, y in wh)
+
+    def _m32(v: int) -> int:
+        return max(32, (v // 32) * 32)
+
+    if w == h:
+        return str(_m32(w))
+    return f"[{_m32(h)},{_m32(w)}]"
+
+
+def _yolo_trainpack(run: Path, imgsz: str = "768", epochs: int = 100) -> None:
     """把数据集目录补齐成自包含训练包：classes.txt / dataset.yaml（val 空时指回
     train，ultralytics 不接受空验证集）/ train.bat（GBK+CRLF）/ 便携 Python 下载器
-    / 训练说明。双击 train.bat = 自动装环境 + 训练，用户 2026-11-17。"""
+    / 训练说明。train.bat 里的 IMGSZ/EPOCHS 取自本次导出配置，不再写死。
+    双击 train.bat = 自动装环境 + 训练，用户 2026-11-17。"""
     d_va = run / "images" / "val"
     has_val = False
     try:
@@ -6176,7 +6196,9 @@ def _yolo_trainpack(run: Path) -> None:
     (run / "_fetch-python.ps1").write_text(_Y_FETCH_PS1, encoding="ascii",
                                            newline="\r\n")
     (run / "train.bat").write_bytes(
-        _Y_TRAIN_BAT.replace("\n", "\r\n").encode("gbk"))
+        _Y_TRAIN_BAT.replace("{{IMGSZ}}", imgsz)
+        .replace("{{EPOCHS}}", str(epochs))
+        .replace("\n", "\r\n").encode("gbk"))
     (run / "训练说明.txt").write_text(_Y_README_TXT, encoding="utf-8-sig",
                                       newline="\r\n")
 
@@ -6561,7 +6583,8 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
                 tot_img += n_img
                 tot_boxes += sum(counts.values())
         # 训练包（classes/dataset.yaml/train.bat/说明）+ 抽检图
-        _yolo_trainpack(run)
+        # IMGSZ 跟随本次导出分辨率，不要再写死
+        _yolo_trainpack(run, _yolo_train_imgsz(sizes))
         _yolo_montage(samples_all, run / "_preview.jpg")
         url = _res_url(run / "_preview.jpg") if (run / "_preview.jpg").exists() else ""
         with _ylock:
