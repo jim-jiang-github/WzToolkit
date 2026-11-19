@@ -6151,6 +6151,18 @@ _Y_README_TXT = """WzToolkit YOLO 训练包（导出即得，双击即训）
 重跑：直接再双击，新一轮结果存到 train2\\、train3\\……不会覆盖旧结果。
 改参：右键 train.bat → 编辑，改 EPOCHS（轮数）。IMGSZ 已按导出分辨率预置，一般不用动。
 整个包（含 .pyruntime）可以拷到任何 Windows 机器直接双击训练。
+
+独立验证集（2026-11-19 起训练集与验证集分开导出）：
+  验证集不在本包内，在 ..\\yolo-val\\<时间戳>\\（2712 张，独立布局 seed 重新
+  随机摆位/相机相位，画面与训练集不重复，mAP 才可信）。
+  本包为了「拷到任何机器都能双击」，dataset.yaml 的 val 暂指回 images/train，
+  等于没有真实验证。要用真实验证集，训练前把 dataset.yaml 里这行：
+      val: images/train
+  改成验证集目录（绝对路径，或相对 path 的相对路径）：
+      val: ../yolo-val/20261119-164206/images/val
+  然后照常双击 train.bat 即可，best.pt 和 mAP 曲线才有意义。
+  Kaggle 训练不用手动改：kernel 同时挂训练集与验证集两个 dataset，
+  train_yolo.py 会自动合成 train/val 各指一份的 dataset.yaml。
 """
 
 
@@ -6188,7 +6200,9 @@ def _yolo_trainpack(run: Path, imgsz: str = "768", epochs: int = 100) -> None:
         pass
     (run / "classes.txt").write_text("\n".join(YOLO_CLASSES) + "\n", encoding="utf-8")
     val_line = "images/val" if has_val else "images/train"
-    note = "" if has_val else "# val 为空：全部进 train，val 指回 train（空验证集 ultralytics 会报错）\n"
+    note = "" if has_val else (
+        "# 独立验证集另见 .exports/yolo-val/<时间戳>/（本包自包含，val 暂指回 train）\n"
+        "# 要真实 mAP 请把下一行 val 指到该目录的 images/val，见 训练说明.txt\n")
     (run / "dataset.yaml").write_text(
         f"path: {run.as_posix()}\ntrain: images/train\n{note}val: {val_line}\n"
         f"nc: {len(YOLO_CLASSES)}\nnames: {json.dumps(YOLO_CLASSES)}\n",
@@ -6225,7 +6239,9 @@ _Y_VAL_README_TXT = """WzToolkit YOLO 验证集（独立 seed 合成，导出即
     YOLO("best.pt").val(data="dataset.yaml", imgsz=736)
 
 imgsz 必须和训练时一致（看训练集包的 train.bat 顶部 IMGSZ），否则指标不可比。
-Kaggle 上把本目录作为第二个数据集挂进去，data 指向这里的 dataset.yaml 即可。
+Kaggle 上本目录已作为独立数据集 pancakesman/wztool-yolo-736-val-v1 上传，
+训练 kernel 的 dataset_sources 同时挂它和训练集 pancakesman/wztool-yolo-736-v2；
+train_yolo.py 会自动合成 train/val 各指一份的 dataset.yaml，不用手动改。
 """
 
 
