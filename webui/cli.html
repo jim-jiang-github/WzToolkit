@@ -840,8 +840,7 @@
         <div class="row" style="margin:2px 0 6px;position:relative">
           <span class="muted" id="yl-count"></span>
           <span style="flex:1"></span>
-          <button class="primary mini" id="yl-start" title="导出全部有怪地图 → .exports/yolo/&lt;时间戳&gt;/ 自包含训练包：images/ + labels/（YOLO 标注）+ dataset.yaml + train.bat —— 双击 train.bat 自动装环境（Python/PyTorch）并开始训练">▶ 导出全部</button>
-          <button class="mini" id="yl-val" title="一键导出独立验证集 → .exports/yolo-val/&lt;时间戳&gt;/（images/val + labels/val + dataset.yaml）。用与训练集完全不同的布局 seed 重新随机怪物摆位/掉落/玩家/相机窗口，画面与训练集不重复，mAP 才可信。分辨率、类别、线程数沿用 ⚙ 设置——必须与训练集导出时一致">▶ 导出验证集</button>
+          <button class="primary mini" id="yl-start" title="一键导出训练集 + 独立验证集：训练集用满 ⚙ 里的随机布局套数 → .exports/yolo/&lt;时间戳&gt;/（images/train + labels/ + dataset.yaml + train.bat，双击 train.bat 自动装环境并开始训练）；接着用 1 套独立 seed 布局 → .exports/yolo-val/&lt;时间戳&gt;/（images/val + labels/val + dataset.yaml），画面与训练集不重复，mAP 才可信。分辨率、类别、线程共用 ⚙ 设置">▶ 导出全部</button>
           <button class="mini" id="yl-stop" hidden>■ 停止</button>
           <button class="mini" id="yl-cfg-btn" title="导出设置：随机布局 / 每布局窗口数 / 分辨率 / 类别">⚙</button>
           <div class="optpop" id="yl-cfg-pop" hidden style="width:300px;left:auto;right:0;top:32px">
@@ -852,7 +851,7 @@
                    title="沿地面每 120px 一个站位点、视窗 1366px，相邻窗口重叠约 91%——封顶 32 几乎不损失信息，整库体积/耗时才可控">
             <div class="optgrp">验证集：每布局最多窗口（0 = 不限）</div>
             <input type="text" id="yl-cfg-valv" value="8" style="width:72px;min-width:0"
-                   title="一键导出验证集时用、不影响训练集。独立 seed 重新合成，与训练集画面不重复；默认 8 窗/布局 ≈ 2700 张，几分钟跑完。分辨率/类别/线程沿用上面的设置">
+                   title="一键导出时附带的那套独立验证集：固定只用 1 套布局，这个数决定每布局最多几个窗口（0=不限），不影响训练集；默认 8 窗/布局 ≈ 2700 张，几分钟跑完。分辨率/类别/线程沿用上面的设置">
             <div class="optgrp">并发线程（实测 4 最快，默认 4，上限 16）</div>
             <input type="text" id="yl-cfg-workers" value="4" style="width:72px;min-width:0"
                    title="多线程并发导出：每线程独立走一张图的「导出→合成怪/掉落/玩家→落盘标注」。随机坐标全部按 seed 决定，并行结果和单线程一致。2026-11-18 端到端实测（24 图 × 144 张，外观池模式）：1 线程 1.00x / 2 线程 1.46x / 4 线程 1.72x / 8 线程 1.73x（交替复测反而比 4 慢约 6%）/ 16 线程 1.07x。⚠ 16 线程因 GIL 排队 + 内存带宽争用 + 每线程持一张整图底图，几乎退回单线程速度，别拉满；默认 4 即可。">
@@ -870,7 +869,8 @@
             <label title="边导出边打包：每张图落盘后立刻追加进 .exports/yolo/&lt;轮次&gt;.zip（JPEG 已压缩，只归档不再压）。导出结束 ZIP 直接可用；中途停止/崩溃，已入包的部分仍可正常解压"><input type="checkbox" id="yl-cfg-zip" checked> 边导出边打包 ZIP</label>
             <label title="导出期间调用 Windows 电源管理 API 持续重置空闲计时器，防止系统自动睡眠/休眠把整轮导出冻住；导出完成或点停止后自动恢复默认策略。只挡『空闲自动睡眠』：手动点睡眠、合上笔记本盖子、电池耗尽仍会睡。屏幕照常可以按电源策略关闭"><input type="checkbox" id="yl-cfg-awake" checked> 导出时阻止系统休眠</label>
             <div class="muted" style="font-size:11.5px;margin-top:8px;border-top:1px solid var(--line);padding-top:7px">
-              全部进训练集（不留验证集）；改完直接关掉，设置会记住。
+              一键导出：训练集用满上面的随机布局套数、图片全进 train（不切 val）；
+              随后自动另出一套独立 seed 的验证集（1 套布局）。改完直接关掉，设置会记住。
             </div>
           </div>
         </div>
@@ -3736,16 +3736,17 @@ function mmTextW(s) {                              // 客户端 Text 用 12px �
   return Math.ceil(_mmMeasure.measureText(s).width);
 }
 function mmFrame(mm, street, name) {
-  const cw = mm.cw, ch = mm.ch;
   // 布局照怀旧服游戏截图 1:1 实测（101030400：canvas 127×134 模板匹配 err1.9，
   // 窗口 x0..142 宽 143 + 最右 1px 半透明阴影列）：
   //   窗宽 = max(143, 58+max(名宽)+10, canvas宽+16)
   //   canvas x = max(10, winW/2-cw/2)（右边距比左边距小，客户端公式如此）
-  //   canvas 行 = 顶蓝线1 + 浅色渐变5 + 背板9 + canvas + 背板2 = ch+17，canvas 在行内 y=15
+  //   canvas 行 = 顶蓝线1 + 浅色渐变5 + 背板9 + canvas + 背板2 = viewH+17
+  // bundle 源由后端给 view_h/crop_y：客户端固定视口高度、图像底部对齐裁切。
+  const cw = mm.cw, vh = mm.view_h || mm.ch;
   const winW = Math.max(143, 58 + Math.max(mmTextW(street), mmTextW(name)), cw + 16);
   const ox = Math.max(10, Math.floor(winW / 2 - cw / 2));
-  const cvH = ch + 17;
-  return { winW, winH: 20 + 46 + cvH + 14, cvH, ox };
+  const cvH = vh + 17;
+  return { winW, winH: 20 + 46 + cvH + 14, cvH, ox, viewH: vh, cropY: mm.crop_y || 0 };
 }
 const MMHUD = {
   // 位置 = 客户端 PosMINIMAP：默认左上 (0,0)，拖动后记住（不提供下拉设置）
@@ -3778,8 +3779,8 @@ function mmHudHTML(d) {
       ${mm.auto ? '<span class="hud-auto" title="源数据没有小地图，这张是工具自动生成的：黑底无背景，只标传送点">自动生成</span>' : ""}
     </div>
     <div class="mm-cvrow" style="height:${g.cvH}px">
-      <div class="mm-inner" style="left:${g.ox}px;top:15px;width:${mm.cw}px;height:${mm.ch}px">
-        <img class="mm-img" src="${mm.url}" alt="minimap">${marks}
+      <div class="mm-inner" style="left:${g.ox}px;top:15px;width:${mm.cw}px;height:${g.viewH}px;overflow:hidden">
+        <img class="mm-img" src="${mm.url}" style="position:absolute;left:0;top:${-g.cropY}px;width:${mm.cw}px;max-width:none;height:auto" alt="minimap">${marks}
       </div>
     </div>
     <div class="mm-bt"></div>
@@ -4161,10 +4162,10 @@ function ylCfgSum() {
   const cls = [["mob", "怪"], ["boss", "BOSS"], ["drop", "掉落"], ["player", "玩家"]]
     .filter(([k]) => YLCFG[k]).map(([, v]) => v);
   $("#yl-cfgsum").textContent =
-    `▶ 导出 ${n ? n + " 张" : "全部有怪地图"}（每张沿地面自动采窗）`
-    + ` · 随机布局 ${YLCFG.lay} · 每布局 ${YLCFG.maxv || "不限"} 窗 · ${YLCFG.size}`
+    `▶ 一键导出 ${n ? n + " 张图" : "全部有怪地图"}（训练集 ${YLCFG.lay} 套布局 + 独立验证集 1 套）`
+    + ` · 每布局 ${YLCFG.maxv || "不限"} 窗 · ${YLCFG.size}`
     + ` · ${YLCFG.workers} 线程并发 · 验证集 ${YLCFG.valv || "不限"} 窗/布局`
-    + ` · 类别：${cls.join(" / ") || "无"} · 全部进 train`
+    + ` · 类别：${cls.join(" / ") || "无"} · 训练集全进 train`
     + (YLCFG.zip ? " · 边导出边打包 ZIP" : "")
     + (YLCFG.awake ? " · 防休眠" : "");
 }
@@ -4490,12 +4491,13 @@ async function yoloPoll() {
   try { d = await api("/api/yolo/status"); } catch (e) { return; }
   $("#yl-stop").hidden = !d.running;
   $("#yl-start").disabled = !!d.running;
-  $("#yl-val").disabled = !!d.running;
   $("#yl-awake").textContent = (d.running && d.keepawake === "on") ? "· ☾ 防休眠中" : "";
   if (d.running || d.total || d.images) {
     $("#yl-prog").hidden = false;
+    const phaseTag = d.phase === "train" ? "训练集 · "
+      : (d.phase === "val" ? "验证集 · " : "");
     $("#yl-stage").textContent = d.error ? "出错"
-      : (d.running ? (d.stage || "跑着…") : "完成");
+      : (d.running ? phaseTag + (d.stage || "跑着…") : "完成");
     // 百分比由后端算好（整图完成 + 各在跑线程的图内完成比例，两位小数）：
     // 只按整图算 339 张要 3~5 分钟才跳一格，看起来像卡死
     const tm = d.total_maps || 0;
@@ -4534,7 +4536,13 @@ async function yoloPoll() {
     $("#yl-previnfo").textContent = "";
   }
   if (d.out) {
-    if (d.kind === "val")
+    if (d.kind === "both" && d.out_train && !d.running)
+      $("#yl-out").textContent =
+        `一键导出完成 —— 训练集：${d.out_train}（${d.n_train_img} 张，全部进 train）；`
+        + `独立验证集：${d.out}（${d.images} 张，1 套独立布局 seed，与训练集画面不重复）。`
+        + `双击训练包里的 train.bat 开始训练；训完用验证集的 dataset.yaml + best.pt `
+        + `跑 yolo val 评估（imgsz=${d.size || YLCFG.size}）。`;
+    else if (d.kind === "val")
       $("#yl-out").textContent =
         `输出目录：${d.out} —— 独立验证集（images/val + labels/val + dataset.yaml + 验证集说明.txt）；`
         + `布局 seed 与训练集完全不同，画面不重复，mAP 才可信。`
@@ -4566,6 +4574,7 @@ async function yoloStart() {
     const body = {
       maps, cls: CLSMODE,
       layouts: YLCFG.lay, size: YLCFG.size, max_views: YLCFG.maxv,
+      val_views: YLCFG.valv,
       workers: YLCFG.workers, auto_zip: YLCFG.zip, keepawake: YLCFG.awake,
       mob: YLCFG.mob, boss: YLCFG.boss, drop: YLCFG.drop, player: YLCFG.player,
     };
@@ -4581,36 +4590,8 @@ async function yoloStart() {
   yoloPoll();
 }
 
-/* 一键导出独立验证集：后端用独立布局 seed 重新合成，画面与训练集不重复。
-   分辨率/类别/线程沿用 ⚙ 设置（必须与训练集导出时一致）。 */
-async function yoloStartVal() {
-  const maps = yoloAllMobMaps();
-  if (!maps.length) {
-    $("#yl-msg").textContent = "地图列表还没加载好（回地图页等列表出来再回来）";
-    return;
-  }
-  if (!YLCFG.mob && !YLCFG.boss && !YLCFG.drop && !YLCFG.player) {
-    $("#yl-cfg-pop").hidden = false;
-    $("#yl-msg").textContent = "⚙ 设置里至少要勾一个类别";
-    return;
-  }
-  $("#yl-msg").textContent = "";
-  try {
-    const body = {
-      maps, cls: CLSMODE, size: YLCFG.size, val_views: YLCFG.valv,
-      workers: YLCFG.workers, keepawake: YLCFG.awake,
-      mob: YLCFG.mob, boss: YLCFG.boss, drop: YLCFG.drop, player: YLCFG.player,
-    };
-    await api("/api/yolo/export-val", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
-  } catch (e) { $("#yl-msg").textContent = "⚠ " + e.message; return; }
-  $("#yl-img").hidden = true;
-  yoloPoll();
-}
-$("#yl-val").onclick = yoloStartVal;
-
+/* 独立验证集入口已并入「▶ 导出全部」（后端一键串联两轮）；需要单独补导时
+   仍可用 scripts/yolo_export_val.py / /api/yolo/export-val。 */
 $("#yl-start").onclick = yoloStart;
 $("#yl-cfg-btn").onclick = (e) => {
   e.stopPropagation();

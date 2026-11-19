@@ -5024,6 +5024,11 @@ def _minimap_payload(outdir: Path, root: Path, mj: dict, meta: dict) -> dict | N
     mm = mj.get("miniMap")
     if not (mm and mm.get("img")):
         return None
+    nx_cw, nx_ch = int(mm.get("cw") or 0), int(mm.get("ch") or 0)
+    # 怀旧服 Unity 客户端显示的是 bundle 里的 canvas（固定高度视口、底部对齐），
+    # 与 NX 预烘焙的 miniMap/canvas 不是同一套素材。库里有就优先用 bundle 图。
+    bundle = CLS_MMIDX / f"{outdir.name}.png"
+    use_bundle = bundle.is_file()
     canvas = outdir / "img" / str(mm["img"])
     auto = False
     if (mm.get("cw") or 0) <= 1:
@@ -5036,6 +5041,9 @@ def _minimap_payload(outdir: Path, root: Path, mj: dict, meta: dict) -> dict | N
                 auto = True
         except Exception:                      # noqa: BLE001
             pass
+    if use_bundle:
+        canvas = bundle                        # 实验版：bundle canvas 覆盖 NX 图
+        auto = False
     if not canvas.exists():
         return None
     try:
@@ -5044,12 +5052,29 @@ def _minimap_payload(outdir: Path, root: Path, mj: dict, meta: dict) -> dict | N
         scale = 1.0
     cx, cy = float(mm.get("centerX", 0)), float(mm.get("centerY", 0))
 
+    if use_bundle:
+        try:
+            from PIL import Image as _Img
+            cw, ch = _Img.open(canvas).size
+        except Exception:                       # noqa: BLE001
+            cw, ch = nx_cw, nx_ch
+        # 客户端 canvas 视口约 100px 高、底部对齐；高图只露下半截。
+        view_h = min(ch, 101)
+        crop_y = ch - view_h
+        sx = cw / nx_cw if nx_cw else 1.0
+        sy = ch / nx_ch if nx_ch else 1.0
+    else:
+        view_h, crop_y, sx, sy = 0, 0, 1.0, 1.0
+
     def px(x, y) -> dict:
-        return {"x": round((float(x) + cx) / scale, 1),
-                "y": round((float(y) + cy) / scale, 1)}
+        # NX 坐标 → canvas 像素；bundle 模式再映射到 bundle 尺寸并扣掉裁切。
+        return {"x": round((float(x) + cx) / scale * sx, 1),
+                "y": round((float(y) + cy) / scale * sy - crop_y, 1)}
 
     prefix = "/preview/" if root is CACHE else "/exports/"
-    if auto:
+    if use_bundle:
+        url = f"/preview/minimap-cls/{outdir.name}.png"
+    elif auto:
         url = f"/preview/minimap/{outdir.name}.png"   # 兜底图在 CACHE/minimap/，不在 root 下
         try:
             from PIL import Image as _Img
@@ -5080,6 +5105,8 @@ def _minimap_payload(outdir: Path, root: Path, mj: dict, meta: dict) -> dict | N
                 npcs.append({**q, "id": k})
     return {"url": url,
             "img_file": str(canvas),
+            "src": "bundle" if use_bundle else ("auto" if auto else "nx"),
+            "view_h": view_h or ch, "crop_y": crop_y,
             "w": mm.get("w"), "h": mm.get("h"),
             "cw": cw, "ch": ch,
             "center_x": mm.get("centerX"), "center_y": mm.get("centerY"),
@@ -5506,6 +5533,8 @@ def _minimap_composite(export: dict, out: Path, zoom: int = 2) -> Path:
     if not (MMUI_STATIC / "cls" / "tb-left.png").is_file():
         raise CliError("经典版小地图素材缺失（webui/assets/minimap/cls）", 1)
     img = Image.open(mm["img_file"]).convert("RGBA")
+    if mm.get("crop_y"):                        # bundle 模式：只画视口内的下半截
+        img = img.crop((0, int(mm["crop_y"]), img.width, img.height))
 
     def mark(name: str, x: int, y: int) -> None:
         p = Image.open(MMUI_STATIC / "cls" / "marks" / f"{name}.png").convert("RGBA")
@@ -5658,6 +5687,10 @@ YOLO_CLASSES = ["mob", "boss", "drop", "player"]
 _yjob: dict = {"running": False, "error": "", "stage": "", "done": 0, "total": 0,
                "log": [], "out": "", "url": "", "images": 0, "maps": 0, "total_maps": 0,
                "keepawake": "off", "inflight": {}, "kind": "train", "size": "",
+               # 一键导出（2026-11-19）：phase 标记整体任务走到哪一阶段，避免两轮
+               # 之间 _yolo_run 把 running 置 False 时前端停掉轮询；out_train /
+               # out_val / n_train_img 让最终状态能同时交代两个包的成果。
+               "phase": "", "out_train": "", "out_val": "", "n_train_img": 0,
                "boxes": {k: 0 for k in YOLO_CLASSES}, "failed": []}
 _ylock = threading.Lock()
 _ystop = threading.Event()
@@ -6705,6 +6738,10 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
 def c_yolo_status() -> dict:
     with _ylock:
         d = {**_yjob, "log": _yjob["log"][-60:]}
+        # 一键导出两轮之间 _yolo_run 会短暂把 running 置 False；整体任务没到
+        # done 时对外仍算 running，否则前端 yoloPoll 会停掉轮询、验证轮进度不再刷新
+        if d.get("phase") and d["phase"] != "done":
+            d["running"] = True
         tm = _yjob.get("total_maps") or 0
         if tm:
             # 百分比 = (已完成整图 + Σ 在跑图的图内完成比例) / 总图数
@@ -6734,6 +6771,39 @@ def c_yolo_status() -> dict:
     return d
 
 
+def _yolo_run_both(maps, mode, layouts, sizes, flags, max_views, val_views,
+                   workers, auto_zip, keepawake, windows=None, cover=False) -> None:
+    """一键导出（2026-11-19）：先出训练集，再接着出独立验证集，一次点完两个包。
+
+    训练轮用满用户设的 layouts 套随机布局，全部写进 images/train；验证轮固定
+    1 套布局、seed 从 _Y_VAL_LI_OFF 起（重新随机摆位/相机），写进 images/val。
+    两轮都走 _yolo_run，各自建自己的时间戳目录、各自接管/恢复防休眠。
+    """
+    train = (maps, mode, layouts, sizes, 0, flags, EXPORTS / "yolo",
+             windows, cover, max_views, 0, workers, auto_zip, keepawake, False)
+    # 验证集分辨率必须与训练轮一致（评估指标才可比），random_size 打开时取第一个
+    val = (maps, mode, 1, sizes[:1], 0, flags, EXPORTS / "yolo-val",
+           None, False, val_views, _Y_VAL_LI_OFF, workers, False, keepawake, True)
+    _yolo_run(*train)
+    if _ystop.is_set():               # 用户点了停止：不要接着再跑一轮验证集
+        with _ylock:
+            _yjob.update(phase="done", running=False, stage="已停止")
+        return
+    with _ylock:
+        train_out = _yjob.get("out", "")
+        n_train = _yjob.get("images", 0)
+        # 切轮：_yolo_run 内部会重置计数，pct 必须一起归零，否则「进度不许回跳」
+        # 的兜底会把上一轮的 100% 钉住，验证轮进度条永远不动
+        _yjob.update(phase="val", running=True, stage="验证集启动", pct=0.0,
+                     out_train=train_out, n_train_img=n_train, kind="both")
+    _yolo_log(f"训练集完成（{n_train} 张）；接着导出独立验证集：1 套布局 / "
+              f"每布局 {val_views or '不限'} 窗，独立 seed 与训练集画面不重复")
+    _yolo_run(*val)
+    with _ylock:
+        _yjob.update(phase="done", out_val=_yjob.get("out", ""),
+                     out_train=train_out, n_train_img=n_train)
+
+
 def c_yolo_export(body: dict) -> dict:
     maps = [str(m).strip() for m in (body.get("maps") or []) if str(m).strip()]
     if not maps:
@@ -6742,10 +6812,9 @@ def c_yolo_export(body: dict) -> dict:
         if _yjob["running"]:
             raise CliError("上一轮还在跑：先等它结束或点「停止」", 1)
     layouts = max(1, min(8, int(body.get("layouts") or 2)))
-    # 用户 2026-11-17：验证集取消——合成数据 train/val 同分布，val 的 mAP 参考
-    # 意义有限；全部进 train，质量校对改为训完拉回本地按新 seed 生成对比图。
-    # 注意不能写 `or 15` 兜底（0 or 15 = 15 会吞掉显式的 0）
-    val_pct = max(0, min(40, int(body.get("val") or 0)))
+    # 用户 2026-11-17：训练集内部不再切同分布 val（那样 mAP 虚高）；2026-11-19
+    # 起改为一键导出时另跑一轮独立 seed 的验证集（见 _yolo_run_both）：所有
+    # 随机布局套数都留给训练集，验证集固定只用 1 套独立布局。
     res = str(body.get("size") or "1366x768")
     try:
         W, H = (int(x) for x in res.lower().split("x"))
@@ -6791,22 +6860,27 @@ def c_yolo_export(body: dict) -> dict:
     # 阻止系统休眠（2026-11-18）：挂机几小时的导出最怕空闲睡眠把线程全冻住。
     # 默认开；老前端不传这个字段也能生效（False 才关）
     keepawake = bool(body.get("keepawake", True))
+    # 一键导出同时产出独立验证集：每布局窗口数单独设（0=不限，不能用 or 兜底吞 0）
+    _vv = body.get("val_views")
+    val_views = max(0, min(64, int(_vv))) if _vv not in (None, "") else 8
     _ystop.clear()
     with _ylock:
         _yjob.update(running=True, error="", stage="启动", done=0,
                      total=0, log=[], out="", url="", zip="", zipped=0,
-                     pct=0.0, inflight={}, keepawake="off", kind="train",
+                     pct=0.0, inflight={}, keepawake="off", kind="both",
+                     phase="train", out_train="", out_val="", n_train_img=0,
                      images=0, maps=0, total_maps=len(maps),
                      boxes={k: 0 for k in YOLO_CLASSES},
                      failed=[])
-    threading.Thread(target=_yolo_run,
-                     args=(maps, mode, layouts, sizes, val_pct, flags,
-                           EXPORTS / "yolo", windows, cover, max_views,
-                           0, workers, auto_zip, keepawake),
+    threading.Thread(target=_yolo_run_both,
+                     args=(maps, mode, layouts, sizes, flags, max_views,
+                           val_views, workers, auto_zip, keepawake,
+                           windows, cover),
                      daemon=True).start()
-    return {"started": True, "maps": len(maps), "auto_zip": auto_zip,
-            "keepawake": keepawake,
-            "total": 0, "layouts": layouts, "sizes": sizes, "workers": workers}
+    return {"started": True, "kind": "both", "maps": len(maps),
+            "auto_zip": auto_zip, "keepawake": keepawake,
+            "total": 0, "layouts": layouts, "val_views": val_views,
+            "sizes": sizes, "workers": workers}
 
 
 # 验证集布局序号从 9000 起：训练集 li 只在 0..8，seed 绝不重合，保证验证画面
@@ -6844,6 +6918,7 @@ def c_yolo_export_val(body: dict) -> dict:
         _yjob.update(running=True, error="", stage="启动", done=0,
                      total=0, log=[], out="", url="", zip="", zipped=0,
                      pct=0.0, inflight={}, keepawake="off", kind="val",
+                     phase="", out_train="", out_val="", n_train_img=0,
                      images=0, maps=0, total_maps=len(maps),
                      boxes={k: 0 for k in YOLO_CLASSES}, failed=[])
     threading.Thread(
