@@ -6518,8 +6518,14 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
                     # 视窗），整库导出体积/耗时爆炸 → 每布局均匀抽 max_views 个
                     # （用户 2026-11-17：339 张全导 + Kaggle 数据集 20GB 硬限制）
                     if max_views and len(views) > max_views:
-                        idx = sorted({round(i * (len(views) - 1) / (max_views - 1))
-                                      for i in range(max_views)})
+                        # max_views=1 时 (max_views-1)=0 会除零，整张图直接失败
+                        # （2026-11-19 验证集小样本发现；训练集 maxv 填 1 同崩）
+                        if max_views == 1:
+                            idx = [len(views) // 2]      # 只取中间那个窗口
+                        else:
+                            idx = sorted({round(i * (len(views) - 1)
+                                                / (max_views - 1))
+                                          for i in range(max_views)})
                         views = [views[i] for i in idx]
                 with _ylock:
                     _yjob["total"] = _yjob.get("total", 0) + len(views)
