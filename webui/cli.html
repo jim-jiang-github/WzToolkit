@@ -526,6 +526,22 @@
   th:first-child, td:first-child { width: 26px; }
   td { white-space: nowrap; }
   .flexline { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  /* 地图信息 + 工具栏从右侧 detail 顶部挪到左栏（2026-11-20）：右侧只留游戏画面，
+     去掉顶部两行信息/按钮后画面顶到最上、可用高度变大，整体更紧凑 */
+  .maptools { position: relative; flex: none; margin: 0 0 6px; padding: 7px 8px;
+              border: 1px solid var(--line); border-radius: 8px; background: #0b0f14; }
+  .maptools[hidden] { display: none; }
+  .maptools .mt-t { font-size: 12px; line-height: 1.45; word-break: break-word; }
+  .maptools .mt-s { font-size: 11px; line-height: 1.45; color: var(--mut);
+                    margin-top: 2px; white-space: nowrap; overflow: hidden;
+                    text-overflow: ellipsis; }
+  .maptools .mt-b { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 7px; }
+  .maptools .mt-b button { padding: 2px 7px; font-size: 11.5px; }
+  /* 弹窗跟着工具区走：从左栏左边缘向下展开，宽度收在左栏内，不压右侧画面 */
+  .maptools .optpop, .maptools .dexpop { left: 0; right: auto; top: 100%; }
+  .maptools .optpop { width: 100%; }
+  .maptools .dexpop { width: 100%; }
+  #detail.compact { padding: 6px; }
   /* 游戏内小地图标记（HUD 上叠加，经典版素材 = MapHelper.img/minimap 的客户端
      bundle 精灵：portal 8×8 / npc 4×7 / user 6×6，客户端画法
      draw(pos-(宽/2,0))：横向居中、顶边对准坐标）。玩家点对应 UIMiniMap.prefab
@@ -670,6 +686,8 @@
           <button id="imgsearch-btn" title="粘贴截图找地图：截一张游戏里的小地图（或整窗截图），Ctrl+V 粘贴进来直接搜">🖼 找图</button>
           <div class="optpop imgpop" id="img-pop" hidden></div>
         </div>
+        <!-- 地图信息 + 工具按钮：2026-11-20 从右侧 detail 顶部挪到左栏，右侧只留画面 -->
+        <div class="maptools" id="maptools" hidden></div>
         <div class="filters" id="filters-map">
           <button class="flt on" data-f="all">全部</button>
           <button class="flt" data-f="mob">有怪</button>
@@ -1006,6 +1024,15 @@ async function clsTables() {
   return CLS_TAB_LOAD;
 }
 
+/* 左栏工具区：只在真正渲染出地图画面时才有内容。#detail 被提示文案 /
+   怀旧服 canvas 兜底 / 加载失败重写时，工具区必须一并收起，否则会留下
+   上一张地图的按钮（点了会操作到已经不存在的 #gvbox）。 */
+function resetMapTools() {
+  const t = $("#maptools");
+  if (t) { t.hidden = true; t.innerHTML = ""; }
+  $("#detail").classList.remove("compact");
+}
+
 /* 怀旧服地图 tab 的默认提示（列表/大图库状态就绪后用 clsHintSync 刷新） */
 function clsHintHTML() {
   const wzjsLine = CLS_WZJS
@@ -1065,7 +1092,10 @@ $("#detail").addEventListener("click", (e) => {
 /* 提示文案是 dataModeSync 打的，那时列表还没拉回来（字数/就绪状态都是旧值）——
    列表到了再刷一次；已经打开某张地图（有 #mapsel）就别动，免得冲掉画面 */
 function clsHintSync() {
-  if (CLSMODE && MODE === "map" && !$("#mapsel")) $("#detail").innerHTML = clsHintHTML();
+  if (CLSMODE && MODE === "map" && !$("#mapsel") && !MAPLOADING) {
+    $("#detail").innerHTML = clsHintHTML();
+    resetMapTools();          // 右侧回到提示文案 → 左栏工具区一并收起
+  }
 }
 
 /* 开关状态同步到 UI + 各 tab（切开关时当前 tab 立即重筛/重列） */
@@ -1078,6 +1108,7 @@ function dataModeSync() {
   // 会盖掉 [hidden]，按钮照样显示却不生效 —— 用户点了没反应就是这个。
   MD.user = false; SK.user = false;     // 换模式：chip 的手动选择不跨模式保留
   if (MODE === "map") {
+    resetMapTools();          // 换数据模式：右侧回默认提示，左栏别留上一张图的按钮
     $("#detail").innerHTML = CLSMODE ? clsHintHTML() : DETAIL_DEFAULT;
     if (!CLSMODE && $("#exp-dir")) $("#exp-dir").textContent = EXPDIR;
     loadLists();
@@ -2047,6 +2078,7 @@ function clsSelect(id) {
     return;
   }
   const det = $("#detail");
+  resetMapTools();          // canvas 兜底没有游戏窗口 → 左栏工具按钮不适用
   const url = `/preview/minimap-cls/${m.id}.png`;
   det.innerHTML = `<div class="clsmap">
     ${CLS_WZJS_STALE ? `<div class="miss" style="margin-bottom:8px">
@@ -3959,6 +3991,7 @@ async function _mapLoad(id, preview, cls) {
   // 用纯前端怪物叠加层，勾「显示怪物」只是显隐，不触发服务端重渲（不闪黑）
   mapRef = { id, preview, cls: !!cls };
   const det = $("#detail");
+  resetMapTools();          // 换图先把左栏旧按钮收起，别让它们指向马上要重建的画面
   det.innerHTML = `<div>地图 <b>${id}</b><br><span class="muted">导出 + 渲染中（大图要几秒）…</span></div>`;
   try {
     const d = await api("/api/map/export", {
@@ -3975,9 +4008,15 @@ async function _mapLoad(id, preview, cls) {
     const pvUrl = d.preview_url + (d.mobs ? `?v=${Date.now()}` : "");
     const nRope = (d.ladder_rope || []).filter((s) => !s[3]).length;
     const nLad = (d.ladder_rope || []).filter((s) => s[3]).length;
-    det.innerHTML = `<div class="flexline" style="position:relative"><div>${d.name ? `<b>${esc(d.name)}</b> · ` : ""}地图 <b>${id}</b>${linkNote} ·
+    // 2026-11-20：地图信息 + 工具按钮挪到左栏（箭头所指），右侧 detail 只留游戏画面。
+    // 弹窗（显示设置 / 怪物图鉴）跟着进左栏，绝对定位挂在 .maptools 下沿。
+    const tools = $("#maptools");
+    tools.hidden = false;
+    det.classList.add("compact");
+    tools.innerHTML = `<div class="mt-t" title="${esc(d.name || "")} · 地图 ${id} · ${d.preview.w}×${d.preview.h}${preview ? "（预览）" : ""}">${d.name ? `<b>${esc(d.name)}</b> · ` : ""}地图 <b>${id}</b>${linkNote} ·
       ${d.preview.w}×${d.preview.h}${preview ? "（预览）" : ""}</div>
-      <div class="row">
+      <div class="mt-s" title="刷怪 ${d.life_count} 个 · 地面 ${d.footholds} 段 · 绳梯 ${d.ladders} 段 · ${esc(d.dir)}">刷怪 ${d.life_count} 个${d.mob_lv ? ` · 推荐等级 <b style="color:var(--acc)">Lv.${d.mob_lv[0]}${d.mob_lv[0] !== d.mob_lv[1] ? "–" + d.mob_lv[1] : ""}</b>` : ""} · 地面 ${d.footholds} 段 · 绳梯 ${d.ladders} 段 · ${esc(d.dir)}</div>
+      <div class="mt-b">
         ${nKinds ? `<button class="mini" id="dex-btn" title="这只地图出现的怪物，带立绘的图鉴">👾 怪物图鉴（${nKinds} 种）</button>` : ""}
         <button class="mini" id="opt-btn" title="显示叠加层与导出选项">⚙ 显示设置</button>
         <button class="mini" id="do-pathdata" title="导出寻路数据包：小地图 canvas + 拼接好的整张大图 + 地形(foothold)/绳子/梯子/传送门标注 → .exports/pathdata/&lt;id&gt;/；annotations.json 里每类标注同时给世界坐标 / 整图像素 / 小地图像素三套坐标与换算公式，给游戏内识别地形与绳子后自动寻路用">🧭 导出寻路数据</button>
@@ -4001,10 +4040,8 @@ async function _mapLoad(id, preview, cls) {
           <input type="range" id="density" min="1" max="5" step="1" value="${OPTS.density}" style="vertical-align:middle;width:110px" />
           ×<b id="density-val">${OPTS.density}</b></label>` : ""}
       </div>
-      ${nKinds ? `<div class="dexpop" id="dex-pop" hidden></div>` : ""}
-      </div>
-      <div class="muted" style="margin:2px 0 6px">刷怪 ${d.life_count} 个${d.mob_lv ? ` · 推荐等级 <b style="color:var(--acc)">Lv.${d.mob_lv[0]}${d.mob_lv[0] !== d.mob_lv[1] ? "–" + d.mob_lv[1] : ""}</b>` : ""} · 地面 ${d.footholds} 段 · 绳梯 ${d.ladders} 段 · ${d.dir}</div>
-      <div class="gvbox" id="gvbox">
+      ${nKinds ? `<div class="dexpop" id="dex-pop" hidden></div>` : ""}`;
+    det.innerHTML = `<div class="gvbox" id="gvbox">
         <div class="gameview" id="gameview">
           <div class="bk-layer" id="bk-back"></div>
           <span class="mapwrap" id="mapsel">
