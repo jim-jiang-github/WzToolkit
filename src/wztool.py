@@ -19,7 +19,8 @@
     wztool maps --json                            # 5. 列出全部地图（JSON）
     wztool map-export 000050000 --mobs            # 6. 导出地图（预览图带怪物）
     wztool map-minimap 000050000                  # 7. 渲染游戏内小地图
-    wztool web                                    # 8. 启动 Web 页面（人看，可选；
+    wztool map-pathdata 102000000 --cls          # 8. 导出寻路数据包（小地图+全图+标注）
+    wztool web                                    # 9. 启动 Web 页面（人看，可选；
                                                   #    双击 wztool.exe 不带参数 = 这条）
 
 坐标与文件格式与客户端一致：怪物帧 PNG 带锚点(ox,oy=脚底中心)，
@@ -5682,6 +5683,294 @@ def cmd_map_minimap(a) -> int:
     return 0
 
 
+# ── 寻路数据包（map-pathdata）──────────────────────────────────────────────
+# 给「游戏里识别地形 / 绳子 → 自动寻路」用：一次性导出小地图 + 拼接好的整图 +
+# 地形(foothold) / 绳梯 / 传送门标注。所有几何同时给 3 套坐标（世界 / 整图像素 /
+# 小地图像素）并写明换算公式，避免下游各自猜坐标系。
+PATHDATA_VER = 1
+
+
+def c_map_pathdata(mid: str, cls: bool = False, out: str = "") -> dict:
+    """导出当前地图的寻路数据包 → .exports/pathdata/<id>/。
+
+    产物：
+      fullmap.png            拼接好的整张大图（1:1，带背景，= 客户端把 tiles/objs 拼完的图）
+      fullmap_nobg.png       同上的透明底版（不含 back 层，便于 CV / 叠加）
+      minimap.png            游戏内小地图 canvas 原图（bundle 优先，否则 NX / 兜底图）
+      annotations.json       全部标注 + 三套坐标 + 换算公式（foothold 带
+                             id/prev/next/layer 拓扑、绳梯类型、传送门目标）
+      fullmap_annotated.png  把标注画到整图上的可视化核对图
+      minimap_annotated.png  把标注画到小地图 canvas 上的可视化核对图
+    """
+    from PIL import Image, ImageDraw
+    import shutil
+
+    mid = str(mid).strip()
+    d = c_map_export(mid, preview=True, cls=bool(cls), no_bg=True)
+    cache_dir = Path(d["dir"])
+    mj = json.loads((cache_dir / "map.json").read_text(encoding="utf-8"))
+    mm = d.get("minimap") or {}
+    ov = d["overlay"]
+    s = float(ov.get("s") or 1.0)
+    minx, miny = float(ov["minx"]), float(ov["miny"])
+
+    outdir = Path(out) if out else EXPORTS / "pathdata" / mid
+    outdir.mkdir(parents=True, exist_ok=True)
+
+    def w2f(x, y):
+        """世界坐标 → 整图 PNG 像素（render_file 画布 = map_bounds 外扩 pad40，1:1）。"""
+        return (round((float(x) - minx) * s, 1), round((float(y) - miny) * s, 1))
+
+    mm_file = Path(mm.get("img_file") or "")
+    has_mm = bool(mm.get("img_file")) and mm_file.is_file()
+    if has_mm:
+        mcx, mcy = float(mm.get("center_x") or 0), float(mm.get("center_y") or 0)
+        msc = float(mm.get("scale") or 1) or 1.0
+        msx, msy = float(mm.get("sx") or 1), float(mm.get("sy") or 1)
+
+        def w2m(x, y):
+            """世界坐标 → 小地图 canvas 像素（UIMiniMap.cpp / _minimap_payload 同款）。"""
+            return (round((float(x) + mcx) / msc * msx, 1),
+                    round((float(y) + mcy) / msc * msy, 1))
+    else:
+        def w2m(x, y):
+            return None
+
+    # ── 图片：直接复制缓存里的成品，不重新渲染 ────────────────────────────
+    files: dict[str, str] = {}
+
+    def put(src, name):
+        p = Path(src) if src else None
+        if not p or not p.is_file():
+            return None
+        dst = outdir / name
+        shutil.copy2(p, dst)
+        files[name] = name
+        return dst
+
+    full_bg = put(cache_dir / "preview.png", "fullmap.png")
+    if full_bg is None:                       # 兜底：至少给一张整图
+        full_bg = put(d.get("preview_path"), "fullmap.png")
+    put(cache_dir / "preview_nobg.png", "fullmap_nobg.png")
+    mm_img = put(mm_file if has_mm else None, "minimap.png")
+
+    im_size = {"w": ov["w"], "h": ov["h"]}
+    if full_bg:
+        with Image.open(full_bg) as _im:
+            im_size = {"w": _im.width, "h": _im.height}
+    mm_size = None
+    if mm_img:
+        with Image.open(mm_img) as _im:
+            mm_size = {"w": _im.width, "h": _im.height}
+
+    # ── 标注：世界坐标为主，附整图 / 小地图像素 ────────────────────────────
+    FH = []
+    for f in mj.get("foothold", []):
+        try:
+            x1, y1 = float(f["x1"]), float(f["y1"])
+            x2, y2 = float(f["x2"]), float(f["y2"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        a, b = w2f(x1, y1), w2f(x2, y2)
+        e = {"id": f.get("id"), "prev": f.get("prev"), "next": f.get("next"),
+             "layer": f.get("layer"),
+             "world": [x1, y1, x2, y2],
+             "fullmap_px": [a[0], a[1], b[0], b[1]],
+             # 线段没有面积，给检测框留 ±2px（约定值，不是素材边界）
+             "bbox_world": [min(x1, x2) - 2, min(y1, y2) - 2,
+                            max(x1, x2) + 2, max(y1, y2) + 2],
+             "bbox_fullmap_px": [min(a[0], b[0]) - 2, min(a[1], b[1]) - 2,
+                                 max(a[0], b[0]) + 2, max(a[1], b[1]) + 2]}
+        m1, m2 = w2m(x1, y1), w2m(x2, y2)
+        if m1:
+            e["minimap_px"] = [m1[0], m1[1], m2[0], m2[1]]
+            e["bbox_minimap_px"] = [min(m1[0], m2[0]) - 1, min(m1[1], m2[1]) - 1,
+                                    max(m1[0], m2[0]) + 1, max(m1[1], m2[1]) + 1]
+        FH.append(e)
+
+    LR = []
+    for r in mj.get("ladderRope", []):
+        try:
+            x = float(r["x"])
+            y1, y2 = float(r["y1"]), float(r["y2"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        lad = int(r.get("l") or 0) == 1
+        pad = 14.0 if lad else 7.0          # WZ 只给中心线，检测框半宽是约定值
+        a, b = w2f(x, y1), w2f(x, y2)
+        e = {"type": "ladder" if lad else "rope",
+             "world": [x, min(y1, y2), max(y1, y2)],
+             "fullmap_px": [a[0], min(a[1], b[1]), max(a[1], b[1])],
+             "bbox_pad": pad,
+             "bbox_world": [x - pad, min(y1, y2), x + pad, max(y1, y2)],
+             "bbox_fullmap_px": [a[0] - pad, min(a[1], b[1]), a[0] + pad, max(a[1], b[1])]}
+        m1, m2 = w2m(x, y1), w2m(x, y2)
+        if m1:
+            e["minimap_px"] = [m1[0], min(m1[1], m2[1]), max(m1[1], m2[1])]
+            e["bbox_minimap_px"] = [m1[0] - 1, min(m1[1], m2[1]),
+                                    m1[0] + 1, max(m1[1], m2[1])]
+        LR.append(e)
+
+    PT = []
+    for p in mj.get("portal", []):
+        try:
+            x, y = float(p.get("x") or 0), float(p.get("y") or 0)
+        except (TypeError, ValueError):
+            continue
+        a = w2f(x, y)
+        e = {"name": p.get("pn", ""), "pt": p.get("pt"),
+             "world": [x, y], "fullmap_px": [a[0], a[1]],
+             "target_map": p.get("tm"),
+             "target_name": p.get("tmn") or p.get("tn") or ""}
+        m1 = w2m(x, y)
+        if m1:
+            e["minimap_px"] = [m1[0], m1[1]]
+        PT.append(e)
+
+    # 怪物刷怪点：沿用 map-export 的结果（已按客户端规则落到 cy 地面，带名字/等级）
+    LIFE = []
+    for l in d.get("life_points", []):
+        try:
+            x, y = float(l["x"]), float(l["y"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        a = w2f(x, y)
+        e = {"type": "m", "id": l.get("id"), "name": l.get("name", ""),
+             "lv": l.get("lv"), "rx0": l.get("rx0"), "rx1": l.get("rx1"),
+             "world": [x, y], "fullmap_px": [a[0], a[1]]}
+        m1 = w2m(x, y)
+        if m1:
+            e["minimap_px"] = [m1[0], m1[1]]
+        LIFE.append(e)
+
+    # NPC 位置：map-export 只挑了 type=m 的怪，这里直接从 map.json 补齐 type=n，
+    # 找 NPC 寻路同样要用；落地规则与刷怪点一致（有 fh 就站 cy）。
+    NPCS = []
+    for l in mj.get("life", []):
+        if l.get("type") != "n":
+            continue
+        try:
+            x = float(l.get("x") or 0)
+            y = float(l.get("cy") if l.get("fh") and l.get("cy") is not None
+                      else l.get("y", 0))
+        except (TypeError, ValueError):
+            continue
+        a = w2f(x, y)
+        e = {"id": str(l.get("id", "")).lstrip("0"),
+             "world": [x, y], "fullmap_px": [a[0], a[1]]}
+        m1 = w2m(x, y)
+        if m1:
+            e["minimap_px"] = [m1[0], m1[1]]
+        NPCS.append(e)
+
+    # ── 可视化核对图：把标注画到整图 / 小地图上 ────────────────────────────
+    def draw_on(base, key, thick, rad, name):
+        if base is None:
+            return
+        with Image.open(base) as _im:
+            im = _im.convert("RGBA")
+        layer = Image.new("RGBA", im.size, (0, 0, 0, 0))
+        dr = ImageDraw.Draw(layer)
+        for e in FH:                                  # 青线 = 可站立地面
+            q = e.get(key)
+            if q:
+                dr.line([(q[0], q[1]), (q[2], q[3])], fill=(34, 211, 238, 255),
+                        width=thick)
+                dr.ellipse([q[0] - rad, q[1] - rad, q[0] + rad, q[1] + rad],
+                           fill=(34, 211, 238, 255))
+        for e in LR:                                  # 绿框 = 梯子，橙框 = 绳子
+            q = e.get("bbox_" + key)
+            if q:
+                col = (80, 220, 120) if e["type"] == "ladder" else (255, 165, 0)
+                dr.rectangle(list(q), fill=col + (70,), outline=col + (255,),
+                             width=max(1, thick))
+        for e in PT:                                  # 蓝圈 = 传送门
+            q = e.get(key)
+            if q:
+                dr.ellipse([q[0] - rad * 2, q[1] - rad * 2,
+                            q[0] + rad * 2, q[1] + rad * 2],
+                           outline=(70, 150, 255, 255), width=max(1, thick))
+                dr.ellipse([q[0] - rad // 2, q[1] - rad // 2,
+                            q[0] + rad // 2, q[1] + rad // 2],
+                           fill=(255, 255, 255, 255))
+        Image.alpha_composite(im, layer).save(outdir / name)
+        files[name] = name
+
+    draw_on(full_bg, "fullmap_px", 2, 3, "fullmap_annotated.png")
+    draw_on(mm_img, "minimap_px", 1, 1, "minimap_annotated.png")
+    files["annotations.json"] = "annotations.json"   # 清单里也包含自己
+
+    counts = {"footholds": len(FH),
+              "ladders": sum(e["type"] == "ladder" for e in LR),
+              "ropes": sum(e["type"] == "rope" for e in LR),
+              "portals": len(PT), "life_points": len(LIFE), "npcs": len(NPCS)}
+    ann = {
+        "format": "wztoolkit-pathdata", "version": PATHDATA_VER,
+        "map_id": mid, "name": d.get("name", ""),
+        "street_name": d.get("street_name", ""),
+        "source": "cls" if cls else "nx", "link": d.get("link"),
+        "classes": {"foothold": "可站立地面线段", "rope": "绳子攀爬",
+                    "ladder": "梯子攀爬", "portal": "传送点"},
+        "notes": [
+            "世界坐标 y 向下，与 WZ / 客户端一致；foothold 的 prev/next 是相邻线段 id"
+            "（0 表示无），layer 是 z 层 —— 建导航图时按 prev/next 连边，绳子/梯子连接不同高度的地面。",
+            "bbox_* 里的 ±2 / bbox_pad 只是给检测框留面积：WZ 原始数据是线段 / 中心线，不是方框。",
+            "ladders_ropes[].bbox_pad 是约定半宽（梯子 14 / 绳子 7 世界像素），不是精确素材宽度。",
+            "portals[].target_map = 999999999 表示出生点 / 无跨图目标；pt=2 是游戏里可见的传送口。",
+        ],
+        "files": sorted(files.keys()),
+        "coord": {
+            "world": "WZ / 客户端世界坐标（y 向下）；world / *_world 字段都是它",
+            "world_to_fullmap": f"fullmap_px = (world - ({minx}, {miny})) * {s}",
+            "fullmap_to_world": f"world = fullmap_px / {s} + ({minx}, {miny})",
+            "world_to_minimap": (f"minimap_px = ((world + ({mcx}, {mcy})) / {msc})"
+                                 f" * ({msx}, {msy})" if has_mm else "本图没有小地图 canvas"),
+        },
+        "fullmap": {**im_size, "minx": minx, "miny": miny, "s": s,
+                    "file": "fullmap.png" if "fullmap.png" in files else None},
+        "minimap": ({"file": "minimap.png", **(mm_size or {}),
+                     "src": mm.get("src"), "center_x": mcx, "center_y": mcy,
+                     "mag": mm.get("mag"), "scale": msc, "sx": msx, "sy": msy,
+                     "view_h": mm.get("view_h"), "scroll_max": mm.get("scroll_max")}
+                    if has_mm else None),
+        "counts": counts,
+        "footholds": FH, "ladders_ropes": LR, "portals": PT,
+        "life_points": LIFE, "npcs": NPCS,
+    }
+    jpath = outdir / "annotations.json"
+    jpath.write_text(json.dumps(ann, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def url_of(name):
+        if name not in files:
+            return ""
+        try:
+            return _res_url(outdir / name)
+        except ValueError:              # --out 指到 .exports 之外，前端没法静态取
+            return ""
+
+    return {"map": mid, "name": d.get("name", ""), "dir": str(outdir),
+            "url": url_of("fullmap_annotated.png"),
+            "minimap_url": url_of("minimap_annotated.png"),
+            "json_url": url_of("annotations.json"),
+            "fullmap": im_size, "files": sorted(files.keys()), "counts": counts}
+
+
+def cmd_map_pathdata(a) -> int:
+    d = c_map_pathdata(a.id, cls=bool(getattr(a, "cls", False)),
+                       out=getattr(a, "out", "") or "")
+    if a.json:
+        _out(d, True)
+    else:
+        c = d["counts"]
+        nm = f"（{d['name']}）" if d["name"] else ""
+        print(f"寻路数据 {d['map']}{nm}: 整图 {d['fullmap']['w']}×{d['fullmap']['h']}"
+              f" · 地面 {c['footholds']} 段 · 梯子 {c['ladders']} · 绳子 {c['ropes']}"
+              f" · 传送门 {c['portals']} · 刷怪点 {c['life_points']} · NPC {c['npcs']}")
+        print(f"目录: {d['dir']}")
+        print("文件: " + " · ".join(d["files"]))
+    return 0
+
+
 def c_map_info(mid: str, _visited: set | None = None) -> dict:
     """查地图元信息，**不渲染**：世界坐标包围盒 / 预览缩放 / 刷怪统计。
 
@@ -7116,7 +7405,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                   "/api/clsbuild", "/api/clsimgsearch",
                   "/api/mob/export",
                   "/api/char/render", "/api/char/export",
-                  "/api/map/export", "/api/map/imgsearch", "/api/export/clear-cache",
+                  "/api/map/export", "/api/map/pathdata", "/api/map/imgsearch",
+                  "/api/export/clear-cache",
                   "/api/yolo/export", "/api/yolo/export-val", "/api/yolo/stop",
                   "/api/ppool/add"}
 
@@ -7294,6 +7584,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                       cls=bool(b.get("cls")),
                       drops=bool(b.get("drops")),
                       players=bool(b.get("players")))
+        elif path == "/api/map/pathdata":
+            self._api(c_map_pathdata, str(b.get("id") or ""),
+                      bool(b.get("cls")), str(b.get("out") or ""))
         elif path == "/api/map/imgsearch":
             img = b.get("image")
             if not img:
@@ -7820,6 +8113,7 @@ def build_parser() -> argparse.ArgumentParser:
   7. wztool map-info 000050000 --json          # 地图元信息（不渲染，含可导窗口范围）
   8. wztool map-export 000050000 --mobs        # → .exports/maps/000050000/（map.json + 贴图 + 窗口图）
   9. wztool map-minimap 000050000              # → 游戏内小地图 PNG
+  10. wztool map-pathdata 102000000 --cls      # → 寻路数据包（小地图 + 拼接全图 + 地形/绳梯标注）
 
 约定:
   - 所有 id 兼容带/不带前导 0（"0100100" 与 "100100" 等价）。
@@ -7961,6 +8255,23 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", default="", metavar="PATH", help="输出 PNG 路径（默认 .exports/maps/<id>/minimap.png）")
     p.add_argument("--preview", action="store_true", help="数据只进预览缓存，不落 .exports")
     _j(p); p.set_defaults(fn=cmd_map_minimap)
+
+    p = sub.add_parser("map-pathdata",
+                       help="导出寻路数据包（小地图 + 拼接全图 + 地形/绳梯/传送门标注）",
+                       epilog="→ .exports/pathdata/<id>/：fullmap.png（拼接好的整图 1:1）/ "
+                              "fullmap_nobg.png /\n"
+                              "minimap.png / annotations.json / fullmap_annotated.png / "
+                              "minimap_annotated.png。\n"
+                              "annotations.json 里每类标注同时给 world / fullmap_px / "
+                              "minimap_px 三套坐标\n"
+                              "+ 换算公式；foothold 带 id/prev/next/layer 拓扑，供游戏内识别地形\n"
+                              "与绳子后做自动寻路。")
+    p.add_argument("id", help="地图 id（怀旧服加 --cls，用不带前导零的页名）")
+    p.add_argument("--cls", action="store_true",
+                   help="数据走怀旧服 WZJS 大图库（默认现代 NX 库）")
+    p.add_argument("--out", default="", metavar="DIR",
+                   help="输出目录（默认 .exports/pathdata/<id>/）")
+    _j(p); p.set_defaults(fn=cmd_map_pathdata)
 
     p = sub.add_parser("clear-cache", help="清空 .cache 预览缓存（.exports 不动）")
     _j(p); p.set_defaults(fn=cmd_clear_cache)

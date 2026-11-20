@@ -3980,6 +3980,7 @@ async function _mapLoad(id, preview, cls) {
       <div class="row">
         ${nKinds ? `<button class="mini" id="dex-btn" title="这只地图出现的怪物，带立绘的图鉴">👾 怪物图鉴（${nKinds} 种）</button>` : ""}
         <button class="mini" id="opt-btn" title="显示叠加层与导出选项">⚙ 显示设置</button>
+        <button class="mini" id="do-pathdata" title="导出寻路数据包：小地图 canvas + 拼接好的整张大图 + 地形(foothold)/绳子/梯子/传送门标注 → .exports/pathdata/&lt;id&gt;/；annotations.json 里每类标注同时给世界坐标 / 整图像素 / 小地图像素三套坐标与换算公式，给游戏内识别地形与绳子后自动寻路用">🧭 导出寻路数据</button>
         <button class="primary mini" id="do-export" title="导出 WebUI 里游戏窗口当前显示的那块画面（1366×768，拖动画布到哪就导哪）→ .exports/maps/&lt;id&gt;/window.png；是否带怪物由「显示怪物」开关决定，不显示背景同样生效">导出窗口</button>
       </div>
       <div class="optpop" id="opt-pop" hidden>
@@ -4108,6 +4109,8 @@ async function _mapLoad(id, preview, cls) {
     // 导出 = 游戏窗口里的 1366×768 画面（不重建面板，结果展示在 #export-out）
     const b = $("#do-export");
     if (b) b.onclick = () => exportWindow();
+    const pdb = $("#do-pathdata");
+    if (pdb) pdb.onclick = () => exportPathData();
     // 悬停导出按钮时高亮游戏窗口：导出范围 = 这块画面
     for (const id of ["do-export"]) {
       const el = $("#" + id), box = $("#gvbox");
@@ -4137,6 +4140,36 @@ async function exportWindow() {
     const w = d.window || {};
     let html = `✅ 已导出<b>当前视窗</b> <b>${w.w || 1366}×${w.h || 768}</b>（左上角世界坐标 ${w.x},${w.y}）→ <code>${d.preview_path}</code>`;
     html += `<img class="expthumb" src="${d.preview_url}?v=${Date.now()}">`;
+    out.innerHTML = html;
+  } catch (e) { out.innerHTML = `<span class="miss">导出失败：${e.message}</span>`; }
+}
+
+/* 导出寻路数据包：小地图 canvas + 拼接好的整张地图 + 地形/绳梯/传送门标注。
+   annotations.json 里每类标注同时给 world / fullmap_px / minimap_px 三套坐标，
+   供游戏内识别地形与绳子后做自动寻路。结果展示在 #export-out，不重建面板。 */
+async function exportPathData() {
+  if (!mapRef) return;
+  const out = $("#export-out");
+  out.innerHTML = '<span class="muted">导出寻路数据中（整图 + 标注叠图，大图要几秒）…</span>';
+  try {
+    const d = await api("/api/map/pathdata", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: mapRef.id, cls: !!mapRef.cls }),
+    });
+    const c = d.counts || {}, v = "?v=" + Date.now();
+    let html = `✅ 已导出<b>寻路数据包</b> → <code>${esc(d.dir)}</code><br>`
+      + `<span class="muted">拼接全图 ${d.fullmap.w}×${d.fullmap.h} · 地面 <b>${c.footholds}</b> 段`
+      + ` · 梯子 ${c.ladders} · 绳子 ${c.ropes} · 传送门 ${c.portals}`
+      + ` · 刷怪点 ${c.life_points} · NPC ${c.npcs}</span><br>`
+      + `<span class="muted">annotations.json 含 world / fullmap_px / minimap_px 三套坐标 + 换算公式；`
+      + `foothold 带 id/prev/next/layer 拓扑，可直接建导航图</span><br>`
+      + `<span class="muted">文件：${(d.files || []).join(" · ")}</span>`;
+    const links = [];
+    if (d.json_url) links.push(`<a href="${d.json_url}${v}" target="_blank">📄 annotations.json</a>`);
+    if (d.url) links.push(`<a href="${d.url}${v}" target="_blank">🗺 整图标注叠图</a>`);
+    if (d.minimap_url) links.push(`<a href="${d.minimap_url}${v}" target="_blank">🧭 小地图标注叠图</a>`);
+    if (links.length) html += `<div class="row" style="margin-top:6px">${links.join(" · ")}</div>`;
+    if (d.url) html += `<img class="expthumb" src="${d.url}${v}" alt="整图标注叠图">`;
     out.innerHTML = html;
   } catch (e) { out.innerHTML = `<span class="miss">导出失败：${e.message}</span>`; }
 }
