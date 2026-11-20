@@ -1143,6 +1143,8 @@ if (!localStorage.getItem("wt_mapopts_players_def")) {
   saveOpts();
 }
 let mapRef = null;      // 当前地图 {id, preview}，滑杆改动时重新加载用
+let MAPLOADING = false; // mapLoad 正在跑：15s 自动刷新别在半途打断
+let OVERLAY_GEN = 0;    // 叠加层渲染代次：异步结果过期就丢掉，别写进新容器
 const VPW = 1366, VPH = 768;   // 游戏窗口（= 客户端画面）= 唯一导出尺寸
 let VIEWPOS = null;     // 窗口左上角在整张地图里的坐标（游戏像素）；null = 居中
 let VPDRAG = null;      // 拖画布进行中
@@ -1625,18 +1627,47 @@ async function boot() {
       errBox.textContent = "⚠ bin\\ 里缺原生工具（nxmap / nxmob / nxscan / nxchar）—— 在项目目录跑一次 scripts\\build.bat，它会自动编译缺失的几个";
     }
     if (st.ui) watchUi(st.ui);
+    await resumeMap();          // 自动刷新后把刚才的地图接回来，不用手动再点
   } catch (e) { fail(e); }
 }
 
 /* 页面版号 = cli.html 的 mtime。改了前端（或重新打包）后，开着的旧标签页
-   15 秒内自动刷新 —— 不然会一直停在老界面上，看起来像功能「不见了」。 */
+   15 秒内自动刷新 —— 不然会一直停在老界面上，看起来像功能「不见了」。
+   但一次刷新会丢掉当前打开的地图（详情区回到提示文案、叠加层没数据），
+   用户看到的就是「过一会界面乱了、手动加载一次地图才恢复」。所以刷新前
+   先把地图 id 记进 sessionStorage，刷新后 boot() 自动接回来。 */
 function watchUi(rev) {
   setInterval(async () => {
     try {
       const s = await api("/api/ui");
-      if (s && s.ui && s.ui !== rev) location.reload();
+      if (!s || !s.ui || s.ui === rev) return;
+      if (MAPLOADING) return;          // 正在导出/渲染地图：别在半途刷新，下一轮再说
+      try {
+        if (mapRef && mapRef.id)
+          sessionStorage.setItem("wt_resume_map", JSON.stringify(
+            { id: mapRef.id, cls: !!mapRef.cls, t: Date.now() }));
+      } catch (e) {}
+      location.reload();
     } catch (e) { /* 服务重启中，忽略这一轮 */ }
   }, 15000);
+}
+
+/* 自动刷新后把刚才打开的地图接回来。列表就绪再点行；只认 60 秒内的刷新，
+   避免很久以前的标签页莫名其妙自己加载地图。等价于用户手动「加载一次」。 */
+async function resumeMap() {
+  let raw = null;
+  try { raw = sessionStorage.getItem("wt_resume_map"); } catch (e) { return; }
+  if (!raw) return;
+  try { sessionStorage.removeItem("wt_resume_map"); } catch (e) {}
+  let r;
+  try { r = JSON.parse(raw); } catch (e) { return; }
+  if (!r || !r.id || !r.t || Date.now() - r.t > 60000) return;
+  try {
+    if (!((CLSMODE ? CLS_MAPS : MAPS) || []).length) await loadLists();
+    const list = CLSMODE ? (CLS_MAPS || []) : (MAPS || []);
+    if (!list.some((m) => String(m.id) === String(r.id))) return;
+    await mapLoad(String(r.id), true, !!r.cls);
+  } catch (e) { /* 数据还没就绪：忽略，用户点一下即可 */ }
 }
 
 async function scan() {
@@ -3450,6 +3481,12 @@ async function playersData() {
 async function lifeOverlayHTML() {
   // 详情图和放大查看器共用的叠加层（圆点 + 随机怪物立绘 + 掉落物），百分比定位，任意缩放都对准
   if (!mapData || !mapData.life_points) return "";
+  // #mapsel 是 display:inline-block，尺寸完全由 <img> 撑开。服务刚启动 /
+  // 远程串流下预览大图晚到时它是 0×0，此刻把百分比定位的标记画进 0 尺寸
+  // 容器，图到了布局一变就会看着「错位、乱乱的」。等 img.onload 里重调
+  // renderLifeDots() 再画；重新点一次地图时图已在缓存、一步到位，所以能恢复。
+  const sel = $("#mapsel");
+  if (!sel || sel.offsetWidth < 2 || sel.offsetHeight < 2) return "";
   const on = $("#life-toggle") && $("#life-toggle").checked;
   const sprites = $("#mob-toggle") && $("#mob-toggle").checked;
   const dropOn = $("#drop-toggle") && $("#drop-toggle").checked;
@@ -3685,7 +3722,9 @@ async function lifeOverlayHTML() {
 }
 
 async function renderLifeDots() {
-  const html = await lifeOverlayHTML();
+  const gen = ++OVERLAY_GEN;
+  const html = await lifeOverlayHTML();   // 内部有 3 个 await（怪图标 / 玩家 / 掉落表）
+  if (gen !== OVERLAY_GEN) return;        // 期间又换图或重画了：丢掉这份过期结果
   const box = $("#lifedots");
   if (box) box.innerHTML = html;
   const mz = $("#mz-dots");
@@ -3909,6 +3948,12 @@ function bindMmHud(d) {
 }
 
 async function mapLoad(id, preview, cls) {
+  // 包装一层只为记「正在加载」：15s 自动刷新撞上半途会打断渲染，界面就花了。
+  MAPLOADING = true;
+  try { return await _mapLoad(id, preview, cls); }
+  finally { MAPLOADING = false; }
+}
+async function _mapLoad(id, preview, cls) {
   if (mapRef && mapRef.id !== id) { VIEWPOS = null; MMDATA = null; }   // 换图：窗口回地图正中
   // 显示设置（OPTS）持久化，换图不再重置；预览图永远不带怪物合成 —— 页面显示
   // 用纯前端怪物叠加层，勾「显示怪物」只是显隐，不触发服务端重渲（不闪黑）
@@ -3982,7 +4027,10 @@ async function mapLoad(id, preview, cls) {
     buildBacks(d);           // 背景视差层（跟镜头走）
     fitGameView();           // 预览格放不下 1366×768 就等比缩小（不出滚动条）
     const img = $("#mapsel img.mapimg");
-    if (img && !img.complete) img.onload = () => { vpPlace(); fitGameView(); };
+    if (img && !img.complete) img.onload = () => {
+      vpPlace(); fitGameView();
+      renderLifeDots();        // 大图到了、#mapsel 尺寸确定了，叠加层再画一次
+    };
     renderLifeDots();          // 显示设置默认勾选：首屏就把刷怪点/怪物叠加层画上
     const ob = $("#opt-btn"), op = $("#opt-pop");
     if (ob && op) ob.onclick = (e) => { e.stopPropagation(); op.hidden = !op.hidden; };
