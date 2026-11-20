@@ -590,6 +590,9 @@
               linear-gradient(270deg, #fff 0 1px, rgb(85,119,153) 1px 2px, transparent 2px) 100% 0/2px 100% no-repeat,
               linear-gradient(rgba(0,0,0,.65), rgba(0,0,0,.65)) 7px 6px/calc(100% - 10px) calc(100% - 6px) no-repeat; }
   .mm-hud .mm-inner { position: absolute; line-height: 0; }
+  /* Canvas = 客户端 UIMiniMap.prefab 的可平移内容层：地形 + 所有标记 + 玩家点
+     都挂在里面，跟镜头一起平移；.mm-inner 是固定视口（overflow:hidden）。 */
+  .mm-hud .mm-pan { position: absolute; left: 0; top: 0; will-change: transform; }
   .mm-hud .mm-cvrow .mm-img { display: block; width: 100%; height: auto;
                               image-rendering: pixelated; }
   .mm-hud .mm-bt { height: 14px; flex: none;
@@ -3757,6 +3760,9 @@ function mmFrame(mm, street, name) {
   const top = mm.cv_top != null ? mm.cv_top : 15;
   const bottom = mm.cv_bottom != null ? mm.cv_bottom : 2;
   const cvH = top + vh + bottom;
+  // cropY 是「无人物位置时的兜底镜头」（静态导出同款，底部对齐）；WebUI 里
+  // 只要摆好视窗，updateMmUser() 就按人物 canvas_y 在 0..scroll_max 内动态
+  // 覆盖；非 bundle 图不滚动，恒 0。
   return { winW, winH: 20 + 46 + cvH + 14, cvH, ox, viewH: vh,
            cropY: mm.crop_y || 0, top };
 }
@@ -3766,31 +3772,44 @@ const MMHUD = {
 };
 let MMDATA = null;      // 当前小地图 payload（玩家点换算参数）
 
-/* 玩家黄点 = 客户端 UIMiniMap.prefab 的 Canvas/LayerMyUser 层。
-   客户端 draw_movable_markers() 公式：
-       (player_pos + center_offset) / 2^mag - sprite_offset + map_draw_origin
-   这里 player_pos 取 1366×768 游戏视窗中心的世界坐标（= 用户说的「当前视窗
-   位置」），再套用后端 px() 同款的 bundle 缩放 sx/sy 并扣掉底部对齐裁切
-   crop_y。拖动/滚轮平移画布 → vpClamp() → applyView() → 这里实时重摆。 */
+/* 客户端 UIMiniMap.prefab：Mask(RectMask2D) 是固定视口，Canvas(pivot 0,1) 是
+   运行时可平移的内容层，LayerObject(地形)/LayerMyUser(玩家点) 都挂在里面。
+   REA IL2CPP 元数据里 SetScrollTarget / UpdateScroll / GetYPosInScroll +
+   m_ContentTransform / m_MaskTransform / m_ScrollTarget / scrollRect 证实
+   是「镜头跟着人物滚」，不是把 canvas 底部对齐钉死（经典 v208 才是整张 1:1，
+   UIMiniMap.cpp:324 还留着 TODO: Toggle scrolling map）。
+   公式：人物在完整 canvas 上的 y = (世界 y + centerY) / 2^mag * sy，
+        镜头偏移 cropY = clamp(py - view_h/2, 0, ch - view_h)。
+   人物往上走 → py 变小 → cropY 变小 → 内容层少下移 → 露出更上面的地形。
+   地形 + 所有标记 + 玩家点同挂 #mm-pan，整层一起 translateY(-cropY)。 */
 function updateMmUser() {
-  const el = $("#mm-user"), mm = MMDATA;
-  if (!el || !mm || !mapData || !VIEWPOS || !mapData.overlay) return;
+  const mm = MMDATA, pan = $("#mm-pan"), el = $("#mm-user");
+  if (!mm || !pan || !mapData || !mapData.overlay) return;
+  const vh = mm.view_h || mm.ch;
+  const scrollMax = Math.max(0, +mm.scroll_max || 0);
+  // 还没摆视角（换图瞬间）→ 沿用后端给的底部对齐兜底镜头，黄点先不显示
+  if (!VIEWPOS) {
+    pan.style.transform = `translateY(${-Math.max(0, +mm.crop_y || 0)}px)`;
+    if (el) el.style.visibility = "hidden";
+    return;
+  }
   const ov = mapData.overlay;
-  const wx = ov.minx + VIEWPOS.x + VPW / 2;
+  const wx = ov.minx + VIEWPOS.x + VPW / 2;   // 视窗中心 = 人物位置
   const wy = ov.miny + VIEWPOS.y + VPH / 2;
   const cx = +mm.center_x || 0, cy = +mm.center_y || 0;
   const s = +mm.scale || 1;
-  const x = (wx + cx) / s * (+mm.sx || 1);
-  const y = (wy + cy) / s * (+mm.sy || 1) - (+mm.crop_y || 0);
-  const vh = mm.view_h || mm.ch;
-  // 客户端 RectMask2D 会把视口外的点裁掉；工具里为了「拖动画布时小地图
-  // 一定有反馈」，超出可见区时把黄点贴到视口边缘（tooltip 仍给真实坐标）。
-  const vx = Math.max(2, Math.min(x, mm.cw - 2));
-  const vy = Math.max(2, Math.min(y, vh - 2));
-  const outside = x < 0 || x > mm.cw || y < 0 || y > vh;
+  const px = (wx + cx) / s * (+mm.sx || 1);   // 完整 canvas 坐标（未扣镜头）
+  const py = (wy + cy) / s * (+mm.sy || 1);
+  const cropY = Math.max(0, Math.min(py - vh / 2, scrollMax));
+  pan.style.transform = `translateY(${(-cropY).toFixed(1)}px)`;
+  if (!el) return;
+  // 黄点是内容层的一员，用完整 canvas 坐标；超出视口时贴边，保证拖动有反馈
+  const vx = Math.max(2, Math.min(px, mm.cw - 2));
+  const vy = Math.max(cropY + 2, Math.min(py, cropY + vh - 2));
   el.style.left = vx.toFixed(1) + "px";
   el.style.top = vy.toFixed(1) + "px";
   el.style.visibility = "visible";
+  const outside = px < 0 || px > mm.cw || py < cropY || py > cropY + vh;
   el.title = `当前视窗 / 人物位置：世界 (${Math.round(wx)}, ${Math.round(wy)})`
            + (outside ? "（已超出小地图视口，贴边显示）" : "");
 }
@@ -3826,7 +3845,9 @@ function mmHudHTML(d) {
     </div>
     <div class="mm-cvrow" style="height:${g.cvH}px">
       <div class="mm-inner" style="left:${g.ox}px;top:${g.top}px;width:${mm.cw}px;height:${g.viewH}px;overflow:hidden">
-        <img class="mm-img" src="${mm.url}" style="position:absolute;left:0;top:${-g.cropY}px;width:${mm.cw}px;max-width:none;height:auto" alt="minimap">${marks}
+        <div class="mm-pan" id="mm-pan" style="width:${mm.cw}px;transform:translateY(${-g.cropY}px)">
+          <img class="mm-img" src="${mm.url}" style="width:${mm.cw}px;max-width:none;height:auto" alt="minimap">${marks}
+        </div>
       </div>
     </div>
     <div class="mm-bt"></div>

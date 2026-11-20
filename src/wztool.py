@@ -5089,7 +5089,7 @@ def _minimap_payload(outdir: Path, root: Path, mj: dict, meta: dict) -> dict | N
     if not (mm and mm.get("img")):
         return None
     nx_cw, nx_ch = int(mm.get("cw") or 0), int(mm.get("ch") or 0)
-    # 怀旧服 Unity 客户端显示的是 bundle 里的 canvas（固定高度视口、底部对齐），
+    # 怀旧服 Unity 客户端显示的是 bundle 里的 canvas（Mask 视口 + 可平移 Canvas），
     # 与 NX 预烘焙的 miniMap/canvas 不是同一套素材。库里有就优先用 bundle 图。
     bundle = CLS_MMIDX / f"{outdir.name}.png"
     use_bundle = bundle.is_file()
@@ -5122,22 +5122,30 @@ def _minimap_payload(outdir: Path, root: Path, mj: dict, meta: dict) -> dict | N
             cw, ch = _Img.open(canvas).size
         except Exception:                       # noqa: BLE001
             cw, ch = nx_cw, nx_ch
-        # 客户端 UIMiniMap.prefab：canvas 挂在运行时设尺寸的 Mask(RectMask2D) 下，
-        # 窗口 chrome = 顶蓝线1 + 渐变5 + canvas + 底4，中间没有经典版那 9px
-        # 黑背板（旧实现把背板算进 canvas 行，于是把可视区压成 101px、切掉了
-        # 顶部 9 行地形，就是「小地图上部分没掉了」）。逐像素量游戏内 102000000
-        # 截图：canvas 可视区 = 108px 地形。画布底部对齐，高图只露最下面 108 行。
+        # 客户端 UIMiniMap.prefab：Mask(RectMask2D) 是固定视口，Canvas(pivot 0,1)
+        # 是运行时可平移的内容层，LayerObject(地形)/LayerMyUser(玩家点) 都挂里面。
+        # REA IL2CPP 元数据明文方法 SetScrollTarget/UpdateScroll/GetYPosInScroll +
+        # 字段 m_ContentTransform/m_MaskTransform/m_ScrollTarget/scrollRect/viewport，
+        # 证实是「镜头跟着人物滚动」，不是把整张 canvas 底部对齐钉死。
+        # 视口高度 = 逐像素量游戏内截图得到的 108px 地形。后端只给静态导出/
+        # 换图瞬间的兜底镜头 crop_y（底部对齐），WebUI 里由 updateMmUser()
+        # 按人物 canvas_y 动态算 clamp(py - view_h/2, 0, ch - view_h) 平移内容层。
         view_h = min(ch, 108)
-        crop_y = ch - view_h
+        scroll_max = max(0, ch - view_h)
+        # crop_y 只作「静态导出 PNG / 换图瞬间」的兜底镜头：沿用上一轮与游戏
+        # 截图逐像素验证过的底部对齐，避免静态导出内容无谓变化。WebUI 里只要
+        # 有视窗位置，updateMmUser() 就用人物 canvas_y 动态覆盖整个可滚动范围。
+        crop_y = scroll_max
         sx = cw / nx_cw if nx_cw else 1.0
         sy = ch / nx_ch if nx_ch else 1.0
     else:
-        view_h, crop_y, sx, sy = 0, 0, 1.0, 1.0
+        view_h, crop_y, scroll_max, sx, sy = 0, 0, 0, 1.0, 1.0
 
     def px(x, y) -> dict:
-        # NX 坐标 → canvas 像素；bundle 模式再映射到 bundle 尺寸并扣掉裁切。
+        # 完整 canvas 坐标（不扣镜头）。地形/所有标记/玩家点都挂在同一个内容层里，
+        # 一起随视口平移 —— 静态导出才在 _minimap_composite 里按 crop_y 裁一次。
         return {"x": round((float(x) + cx) / scale * sx, 1),
-                "y": round((float(y) + cy) / scale * sy - crop_y, 1)}
+                "y": round((float(y) + cy) / scale * sy, 1)}
 
     prefix = "/preview/" if root is CACHE else "/exports/"
     if use_bundle:
@@ -5175,10 +5183,12 @@ def _minimap_payload(outdir: Path, root: Path, mj: dict, meta: dict) -> dict | N
             "img_file": str(canvas),
             "src": "bundle" if use_bundle else ("auto" if auto else "nx"),
             "view_h": view_h or ch, "crop_y": crop_y,
+            # 镜头可平移范围：人物跟随时 clamp(py - view_h/2, 0, scroll_max)
+            "scroll_max": scroll_max,
             # bundle 的 canvas 行没有经典版 9px 黑背板：前置只有 6px、底部 4px
             "cv_top": 6 if use_bundle else 15,
             "cv_bottom": 4 if use_bundle else 2,
-            # 世界坐标 → canvas 像素的缩放（黄点/视窗联动用，与 px() 同款）
+            # 世界坐标 → 完整 canvas 像素的缩放（黄点/镜头联动用，与 px() 同款）
             "sx": sx, "sy": sy,
             "w": mm.get("w"), "h": mm.get("h"),
             "cw": cw, "ch": ch,
@@ -5609,12 +5619,18 @@ def _minimap_composite(export: dict, out: Path, zoom: int = 2) -> Path:
     if not (MMUI_STATIC / "cls" / "tb-left.png").is_file():
         raise CliError("经典版小地图素材缺失（webui/assets/minimap/cls）", 1)
     img = Image.open(mm["img_file"]).convert("RGBA")
-    if mm.get("crop_y"):                        # bundle 模式：只画视口内的下半截
-        img = img.crop((0, int(mm["crop_y"]), img.width, img.height))
+    # bundle 模式：静态导出没有「当前人物位置」，用后端给的底部对齐兜底镜头
+    # 裁一帧 view_h 高的视口；标记坐标是完整 canvas 坐标，画之前扣掉镜头偏移。
+    off_y = int(mm.get("crop_y") or 0)
+    if mm.get("src") == "bundle" and mm.get("view_h"):
+        vh = int(mm["view_h"])
+        img = img.crop((0, off_y, img.width, min(img.height, off_y + vh)))
+    else:
+        off_y = 0
 
     def mark(name: str, x: int, y: int) -> None:
         p = Image.open(MMUI_STATIC / "cls" / "marks" / f"{name}.png").convert("RGBA")
-        img.alpha_composite(p, (int(x) - p.width // 2, int(y)))
+        img.alpha_composite(p, (int(x) - p.width // 2, int(y) - off_y))
 
     for n in mm.get("npcs", []):
         mark("npc", n["x"], n["y"])
