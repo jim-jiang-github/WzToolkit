@@ -2,6 +2,9 @@
 //
 //   nxchar list <Category>            -> {"items":[{id,name,skin?},...]}
 //   nxchar dump --out DIR [opts]       -> {"frames":[{"action","frame","delay","anchors","layers"}]}
+//   nxchar icon <Category> <id> <out.png>
+//   nxchar tiles <slot> <out>          -> 批量导出该部位全部素材的 stand1 首帧图层
+//                                         输出 <out>/img/*.png + <out>/<slot>/<id>.json
 //
 // Categories: Skin (root 000020XX body / 000120XX head), Hair, Face, Cap, Coat,
 //             Pants, Longcoat, Shoes, Glove, Cape, Shield, Weapon
@@ -511,6 +514,96 @@ static int cmd_icon(const std::string & cat, const std::string & id, const std::
     return write_png(pick.get_bitmap(), out) ? 0 : 4;
 }
 
+// ---------------------------------------------------------------- tiles
+// 一次进程导出某部位全部素材的 stand1 首帧图层，供 Python 侧建全量索引。
+// 与 dump 共用 emit/collect，保证 z / origin / map 元数据完全一致。
+static int cmd_tiles(int argc, char ** argv) {
+    if (argc < 4) { std::cerr << "usage: nxchar tiles <slot> <out>\n"; return 2; }
+    std::string slot = argv[2];
+    std::string out  = argv[3];
+    const char * cat = category_of(slot);
+    if (!*cat) { std::cerr << "unknown slot " << slot << "\n"; return 2; }
+    nl::node dir = nl::nx::Character[cat];
+    if (!dir) { std::cerr << "no category " << cat << "\n"; return 2; }
+
+    g_out = out;
+    fs::create_directories(fs::path(out) / "img");
+    fs::create_directories(fs::path(out) / slot);
+
+    int total = 0, ok = 0;
+    for (nl::node it : dir) {
+        std::string nm = it.name();
+        if (nm.size() < 5 || nm.compare(nm.size() - 4, 4, ".img") != 0) continue;
+        std::string id = nm.substr(0, nm.size() - 4);
+        bool numeric = !id.empty();
+        for (char c : id)
+            if (!std::isdigit(static_cast<unsigned char>(c))) { numeric = false; break; }
+        if (!numeric) continue;
+        ++total;
+
+        std::vector<std::string> layers;
+        std::string kp = std::string(slot) + id;
+
+        if (slot == "face") {
+            nl::node fd = it["default"];
+            if (fd) {
+                if (fd.get_bitmap())
+                    emit(layers, "face", "face", fd, kp + "_face_default");
+                else for (nl::node c : fd)
+                    if (c.get_bitmap())
+                        emit(layers, "face", c.name(), c, kp + "_face_default_" + c.name());
+            }
+            if (layers.empty()) {
+                const char * prefs[] = { "blink", "smile", "hit", "angry", "glitter" };
+                nl::node ex;
+                for (const char * p : prefs) if (expr_face(it[p])) { ex = it[p]; break; }
+                if (!ex) for (nl::node c : it) {
+                    if (std::string(c.name()) == "default") continue;
+                    if (expr_face(c)) { ex = c; break; }
+                }
+                nl::node b = expr_face(ex);
+                if (b) emit(layers, "face", "face", b, kp + "_face_expr");
+            }
+        } else {
+            nl::node fr = it["stand1"]["0"];
+            if (!fr) {
+                nl::node sn = it["stand1"];
+                if (sn) for (nl::node c : sn) {
+                    std::string cn = c.name();
+                    bool num = !cn.empty();
+                    for (char ch : cn)
+                        if (!std::isdigit(static_cast<unsigned char>(ch))) { num = false; break; }
+                    if (num) { fr = c; break; }
+                }
+            }
+            if (fr) collect(layers, slot, fr, kp, it, "stand1", 0);
+            if (layers.empty()) {
+                nl::node d = it["default"];
+                if (d.get_bitmap()) emit(layers, slot, "default", d, kp + "_default");
+                else for (nl::node c : d)
+                    if (c.get_bitmap())
+                        emit(layers, slot, c.name(), c, kp + "_default_" + c.name());
+            }
+        }
+        if (layers.empty()) continue;
+
+        std::ostringstream js;
+        js << "{\"id\":\"" << esc(id) << "\",\"slot\":\"" << esc(slot)
+           << "\",\"layers\":[";
+        for (size_t i = 0; i < layers.size(); ++i) {
+            if (i) js << ",";
+            js << layers[i];
+        }
+        js << "]}";
+        std::ofstream f((fs::path(out) / slot / (id + ".json")).string());
+        f << js.str();
+        ++ok;
+    }
+    std::cout << "{\"slot\":\"" << esc(slot) << "\",\"total\":" << total
+              << ",\"ok\":" << ok << "}\n";
+    return 0;
+}
+
 int main(int argc, char ** argv) {
     if (argc < 2) {
         std::cerr << "usage:\n"
@@ -526,6 +619,7 @@ int main(int argc, char ** argv) {
     std::string cmd = argv[1];
     if (cmd == "list") return cmd_list(argc > 2 ? argv[2] : "");
     if (cmd == "icon" && argc >= 5) return cmd_icon(argv[2], argv[3], argv[4]);
+    if (cmd == "tiles" && argc >= 4) return cmd_tiles(argc, argv);
     if (cmd == "dump") return cmd_dump(argc, argv);
     std::cerr << "unknown command " << cmd << "\n";
     return 1;
