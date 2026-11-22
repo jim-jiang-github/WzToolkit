@@ -6028,6 +6028,7 @@ def c_map_pathdata(mid: str, cls: bool = False, out: str = "") -> dict:
             return ""
 
     return {"map": mid, "name": d.get("name", ""), "dir": str(outdir),
+            "source": "cls" if cls else "nx",
             "url": url_of("fullmap_annotated.png"),
             "minimap_url": url_of("minimap_annotated.png"),
             "json_url": url_of("annotations.json"),

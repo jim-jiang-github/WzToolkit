@@ -1102,6 +1102,8 @@ function clsHintSync() {
 function dataModeSync() {
   $$("#datamode button").forEach((b) =>
     b.classList.toggle("on", (b.dataset.dm === "cls") === CLSMODE));
+  // 切服后旧 mapRef 的 cls 会让「导出寻路数据」误用另一种数据源
+  mapRef = null;
   // 「有怪/无怪」两种模式都支持：怀旧服的刷怪名单由 /api/cls/maps 的
   // life_maps 下发（canvas 回退模式没有 → 点了只提示「刷怪数据未加载」）。
   // 以前这里是 $("#filters-map").hidden = CLSMODE，但 .filters{display:flex}
@@ -3986,10 +3988,11 @@ async function mapLoad(id, preview, cls) {
   finally { MAPLOADING = false; }
 }
 async function _mapLoad(id, preview, cls) {
+  const useCls = cls === undefined ? CLSMODE : !!cls;
   if (mapRef && mapRef.id !== id) { VIEWPOS = null; MMDATA = null; }   // 换图：窗口回地图正中
   // 显示设置（OPTS）持久化，换图不再重置；预览图永远不带怪物合成 —— 页面显示
   // 用纯前端怪物叠加层，勾「显示怪物」只是显隐，不触发服务端重渲（不闪黑）
-  mapRef = { id, preview, cls: !!cls };
+  mapRef = { id, preview, cls: useCls };
   const det = $("#detail");
   resetMapTools();          // 换图先把左栏旧按钮收起，别让它们指向马上要重建的画面
   det.innerHTML = `<div>地图 <b>${id}</b><br><span class="muted">导出 + 渲染中（大图要几秒）…</span></div>`;
@@ -3998,7 +4001,7 @@ async function _mapLoad(id, preview, cls) {
       method: "POST", headers: { "Content-Type": "application/json" },
       // 底图恒用无背景版：背景改由前端视差层现画（跟镜头走）；烤好背景的
       // 整图由后端顺带渲染，只给「点开放大查看」用
-      body: JSON.stringify({ id, preview, mobs: false, no_bg: true, cls: !!cls }),
+      body: JSON.stringify({ id, preview, mobs: false, no_bg: true, cls: useCls }),
     });
     const nKinds = (d.life_kinds || []).length;
     // 链接图：自己的 img 是空的，客户端渲染 link 指向的那张 —— 后端已顺着导出目标图
@@ -4195,6 +4198,7 @@ async function exportPathData() {
     });
     const c = d.counts || {}, v = "?v=" + Date.now();
     let html = `✅ 已导出<b>寻路数据包</b> → <code>${esc(d.dir)}</code><br>`
+      + `<span class="muted">数据源：<b>${d.source === "cls" ? "怀旧服 WZJS" : "现代库 NX"}</b></span><br>`
       + `<span class="muted">拼接全图 ${d.fullmap.w}×${d.fullmap.h} · 地面 <b>${c.footholds}</b> 段`
       + ` · 梯子 ${c.ladders} · 绳子 ${c.ropes} · 传送门 ${c.portals}`
       + ` · 刷怪点 ${c.life_points} · NPC ${c.npcs}</span><br>`
