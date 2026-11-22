@@ -2632,16 +2632,18 @@ def _cls_thumbs_load():
         return None
     if not _cls_ready():
         return None
-    st = _cls_thumbs["state"]
-    if st is not None and st["bundle_mtime"] == json.loads(
-            (CLS_MMIDX / "index.meta.json").read_text(encoding="utf-8")).get("mtime"):
-        return st["mids"], st["arr"]
     meta = json.loads((CLS_MMIDX / "index.meta.json").read_text(encoding="utf-8"))
+    st = _cls_thumbs["state"]
+    # 缓存也要认签名版本：只比 bundle mtime 的话，服务不重启而 thumbs.npz
+    # 被重建（升了 CLS_SIGVER）时，进程会一直抱着旧口径的签名数组不放。
+    if st is not None and st.get("sigver") == CLS_SIGVER \
+            and st["bundle_mtime"] == meta.get("mtime"):
+        return st["mids"], st["arr"]
     try:
         with np.load(CLS_THUMBS_NPZ, allow_pickle=False) as z:
             ver = int(z.get("sigver", 1))       # 先读版本，别在 np.load 上下文里覆写文件
             if ver == CLS_SIGVER:
-                st = {"bundle_mtime": meta.get("mtime"),
+                st = {"bundle_mtime": meta.get("mtime"), "sigver": CLS_SIGVER,
                       "mids": z["mids"], "arr": z["thumbs"].astype(np.float32)}
     except Exception:                        # noqa: BLE001
         return None
