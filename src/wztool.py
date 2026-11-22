@@ -2691,24 +2691,30 @@ def _cls_qcrops(qg, q=None):
 
 
 def _cls_match_at(qg, cg, fx, fy):
-    """canvas 按 (fx, fy) 缩放后与查询图双向模板匹配。
+    """canvas 按 (fx, fy) 缩放后，把查询图当模板在 canvas 里滑窗对齐。
 
     fx/fy 独立扫：游戏视口是「横向接近 1:1、纵向裁到 ~100px」，以面积比
-    推单一等比尺度会刚好跨过最佳点（勇士部落 0.93 → 0.34）。"""
+    推单一等比尺度会刚好跨过最佳点（勇士部落 0.93 → 0.34）。
+
+    只保留「canvas 覆盖查询」这一个方向：查询是游戏里显示出来的那一块，
+    必然是完整 canvas 的子区域（视口裁剪 + 镜头滚动）。旧代码在 c2 比查询
+    小时反过来 matchTemplate(qg, c2)，等于让 53×21 的窄条在 239×97 上滑
+    一万多个位置里挑最像的一块 —— 低信息小 canvas 靠这个稳定刷到 0.4+，
+    把必须整图对齐的正确图挤到 200 名开外（鳄鱼潭1 → 被孽咒的丛林）。
+    装不下的尺度直接淘汰，交给网格里更大的 fx/fy；也顺带消掉了原来
+    「一边大一边小」两个分支都不满足时返回 -1 的夹缝。"""
     qh, qw = qg.shape
     ch, cw = cg.shape
     nw = max(8, int(round(cw * fx)))
     nh = max(8, int(round(ch * fy)))
+    if nw < qw or nh < qh:
+        return -1.0
     interp = cv2.INTER_AREA if fx < 1 and fy < 1 else cv2.INTER_LINEAR
     try:
         c2 = cv2.resize(cg, (nw, nh), interpolation=interp)
-        if nw >= qw and nh >= qh:             # 查询画布是 canvas 的一部分（常态）
-            return float(cv2.matchTemplate(c2, qg, cv2.TM_CCOEFF_NORMED).max())
-        if nw <= qw and nh <= qh:             # 反过来：小 canvas 落进大查询图
-            return float(cv2.matchTemplate(qg, c2, cv2.TM_CCOEFF_NORMED).max())
+        return float(cv2.matchTemplate(c2, qg, cv2.TM_CCOEFF_NORMED).max())
     except cv2.error:
-        pass
-    return -1.0
+        return -1.0
 
 
 def _cls_score_one(qg, cg, qcrops=None, fine=False):
