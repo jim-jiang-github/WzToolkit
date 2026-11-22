@@ -1544,7 +1544,8 @@ def c_map_imgsearch(image: str) -> dict:
 
 CLS_MMIDX = CACHE / "minimap-cls"
 CLS_THUMBS_NPZ = CLS_MMIDX / "thumbs.npz"
-CLS_SIGVER = 2                              # 签名算法版本：2=底部视口签名（旧 1=整张 canvas）
+CLS_SIGVER = 3                              # 签名算法版本：3=顶/中/底多视口（2=底部视口，1=整张 canvas）
+CLS_VIEWPORTS = 3                           # 镜头跟随人物，签名按三个视口窗口各存一份
 CLS_NAMES = CLS_MMIDX / "names.json"          # 地图名表缓存（带 json 包 mtime 戳）
 _clsjob: dict = {"running": False, "error": "", "done": 0, "total": 0, "stage": ""}
 _cls_lock = threading.Lock()
@@ -2537,15 +2538,20 @@ def _cls_build() -> None:
         _cls_lock.release()
 
 
-def _cls_view(g):
-    """canvas → 游戏里真正露出来的底部横条（宽:高≈2:1）。
+def _cls_views(g):
+    """canvas → 游戏里可能露出的视口窗口（宽:高≈2:1 的固定高度横条）。
 
-    怀旧服 Unity 版小地图是固定高度视口 + 底部对齐，高 canvas 上半截根本
-    不显示。签名和精排都只认这块，不然「画布 vs 整图」天然压分（勇士部落
-    实测整图只有 0.34，底部视口 0.93）。"""
+    怀旧服 UIMiniMap 是 ScrollRect：cropY = clamp(py - view_h/2, 0, ch-view_h)，
+    视口跟着人物上下滚动，高 canvas 露出的不是永远底部那一截（2026-11-20
+    4dc9561 实证）。签名按顶/中/底三个窗口各存一份，粗筛取最像的那份，
+    免得「只认底部」把人物在上半张时的正确 canvas 直接踢出候选。
+    矮 canvas（h<=vh）三个窗口都退化成整图。"""
     h, w = g.shape
     vh = min(h, max(40, int(round(w / 2))))
-    return g[h - vh:, :]
+    if h <= vh:
+        return [g] * CLS_VIEWPORTS
+    tops = [0, (h - vh) // 2, h - vh]
+    return [g[t:t + vh, :] for t in tops]
 
 
 def _cls_norm64(g):
@@ -2557,15 +2563,16 @@ def _cls_norm64(g):
 
 
 def _cls_thumb_one(mid: str):
+    """一张 canvas → (CLS_VIEWPORTS, 64, 64) 归一化 int8 签名组。"""
     g = cv2.imread(str(CLS_MMIDX / f"{mid}.png"), cv2.IMREAD_GRAYSCALE)
     if g is None:
         return None
-    t = _cls_norm64(_cls_view(g))
-    return np.clip(t * 127.0, -127, 127).astype(np.int8)
+    return np.stack([np.clip(_cls_norm64(v) * 127.0, -127, 127).astype(np.int8)
+                     for v in _cls_views(g)])
 
 
 def _cls_thumbs_build(progress: bool = False) -> None:
-    """怀旧服库的 64×64 归一化签名（500 来张，秒级）。"""
+    """怀旧服库的多视口 64×64 归一化签名（500 来张，秒级）。"""
     if cv2 is None or np is None:
         return
     if _cls_thumbs["building"]:
@@ -2577,7 +2584,7 @@ def _cls_thumbs_build(progress: bool = False) -> None:
         if progress:
             _clsjob.update(stage="生成找图签名", done=0, total=len(mids))
         rows = [_cls_thumb_one(m) for m in mids]
-        arr = np.zeros((len(mids), THUMB_PX, THUMB_PX), dtype=np.int8)
+        arr = np.zeros((len(mids), CLS_VIEWPORTS, THUMB_PX, THUMB_PX), dtype=np.int8)
         kept: list[str] = []
         for mid, t in zip(mids, rows):
             if t is None:
@@ -2743,11 +2750,12 @@ def _cls_score_aniso(qg, cg, qcrops=None):
 
 
 def c_cls_imgsearch(image: str) -> dict:
-    """怀旧服截图找图：拿查询图的「地形画布」和 bundle canvas 的底部视口比。
+    """怀旧服截图找图：拿查询图的「地形画布」和 bundle canvas 对齐。
 
-    游戏只显示 canvas 底部约 100px（固定视口、底部对齐），所以签名库和精排
-    都按这块来；x/y 独立多尺度对齐。整窗/整屏截图自动滑窗找画布区域。
-    粗筛（底部 2:1 的 64×64 签名）→ 多尺度粗排 → 前 15 名密网格精排。"""
+    游戏是固定高度视口 + 镜头跟随人物滚动（ScrollRect），高 canvas 露出的
+    横条位置不固定，所以签名库按顶/中/底多视口各存一份、粗筛取最像的那份；
+    精排把查询当模板在缩放后的整张 canvas 里滑窗，x/y 独立多尺度对齐。
+    整窗/整屏截图自动滑窗找画布区域。粗筛 → 多尺度粗排 → 前 15 名密网格精排。"""
     if cv2 is None or np is None:
         raise CliError("缺依赖：先跑 python scripts\\deps.py（依赖装在 .pylibs\\ 里）", 1)
     if _cls_w_dir() is None:
@@ -2786,8 +2794,13 @@ def c_cls_imgsearch(image: str) -> dict:
     qn = float(np.abs(qsig[0]).max())
     if qn < 1e-3:
         raise CliError("截图几乎是纯色（没有可识别的地形），换一张小地图截图", 2)
-    # 粗筛：签名库已经是「底部游戏视口」，查整窗时滑窗取最像的一块
-    mat = arr.reshape(len(mids), -1) @ qsig.T
+    # 粗筛：签名库按顶/中/底多视口各存一份，逐窗口打分后按 mid 取最大，
+    # 避免「只认底部」把人物在上半张时露出的正确 canvas 踢出 top60。
+    if arr.ndim == 4:
+        mat = np.max([arr[:, k].reshape(len(mids), -1) @ qsig.T
+                      for k in range(arr.shape[1])], axis=0)
+    else:                                     # 兼容旧 (n,64,64) 单视口索引
+        mat = arr.reshape(len(mids), -1) @ qsig.T
     coarse = mat.max(axis=1)
     crops_of = {str(mids[i]): [int(j) for j in np.argsort(mat[i])[::-1][:5]]
                 for i in range(len(mids))}
