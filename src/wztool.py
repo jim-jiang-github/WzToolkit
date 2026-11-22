@@ -1544,8 +1544,9 @@ def c_map_imgsearch(image: str) -> dict:
 
 CLS_MMIDX = CACHE / "minimap-cls"
 CLS_THUMBS_NPZ = CLS_MMIDX / "thumbs.npz"
-CLS_SIGVER = 3                              # 签名算法版本：3=顶/中/底多视口（2=底部视口，1=整张 canvas）
+CLS_SIGVER = 4                              # 签名算法版本：4=填 UI 底色（3=多视口，2=底部视口，1=整张）
 CLS_VIEWPORTS = 3                           # 镜头跟随人物，签名按三个视口窗口各存一份
+CLS_BG = 63                                 # 怀旧服小地图 UI 背景板灰度（游戏截图实测）
 CLS_NAMES = CLS_MMIDX / "names.json"          # 地图名表缓存（带 json 包 mtime 戳）
 _clsjob: dict = {"running": False, "error": "", "done": 0, "total": 0, "stage": ""}
 _cls_lock = threading.Lock()
@@ -2513,7 +2514,8 @@ def _cls_build() -> None:
             h, w = crop.shape[:2]
             if w < 8 or h < 8:
                 continue
-            # RGB 预乘 alpha：透明=黑（atlas 杂色绝不能进库），PNG 仍带透明通道
+            # RGB 预乘 alpha：透明=黑（atlas 杂色绝不能进库），PNG 仍带透明通道。
+            # 找图读图时按 alpha 把这块填回 UI 底色（_cls_canvas_gray），别拿黑底直接比。
             bgra = cv2.cvtColor(crop, cv2.COLOR_RGBA2BGRA)
             al = (bgra[:, :, 3:4].astype(np.float32) / 255.0)
             bgra[:, :, :3] = (bgra[:, :, :3].astype(np.float32) * al).astype(np.uint8)
@@ -2536,6 +2538,24 @@ def _cls_build() -> None:
     finally:
         _clsjob["running"] = False
         _cls_lock.release()
+
+
+def _cls_canvas_gray(mid: str, bg: int = CLS_BG):
+    """读一张怀旧服 canvas：按 alpha 把透明区填成游戏里的 UI 底色。
+
+    bundle 里透明区的 RGB 是相邻贴图杂色，建库时预乘 alpha 成了纯黑；
+    游戏里这块露的是深灰背景板（≈63）。黑底会让「地形比背景亮」变成
+    「地形比背景暗」，明暗极性反转 —— 鳄鱼潭1（地形灰度中位 35）实测
+    自匹配从 1.000 掉到 0.189、粗筛排名 509。签名和精排必须共用这一个
+    口径，所以两边都走这个函数。"""
+    c4 = cv2.imread(str(CLS_MMIDX / f"{mid}.png"), cv2.IMREAD_UNCHANGED)
+    if c4 is None:
+        return None
+    if c4.ndim == 3 and c4.shape[2] == 4:
+        bgr = cv2.cvtColor(c4, cv2.COLOR_BGRA2BGR)
+        bgr[c4[:, :, 3] < 128] = (bg, bg, bg)
+        return cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    return cv2.cvtColor(c4, cv2.COLOR_BGR2GRAY)
 
 
 def _cls_views(g):
@@ -2564,7 +2584,7 @@ def _cls_norm64(g):
 
 def _cls_thumb_one(mid: str):
     """一张 canvas → (CLS_VIEWPORTS, 64, 64) 归一化 int8 签名组。"""
-    g = cv2.imread(str(CLS_MMIDX / f"{mid}.png"), cv2.IMREAD_GRAYSCALE)
+    g = _cls_canvas_gray(mid)
     if g is None:
         return None
     return np.stack([np.clip(_cls_norm64(v) * 127.0, -127, 127).astype(np.int8)
@@ -2727,11 +2747,14 @@ def _cls_match_at(qg, cg, fx, fy):
 def _cls_score_one(qg, cg, qcrops=None, fine=False):
     """查询画布 vs 一张怀旧服 canvas：x/y 独立多尺度，取最高 NCC。
 
-    低信息 canvas（alpha 覆盖率极低的窄条）会把纯色区匹配成 1.0，按灰度
-    标准差滤掉（102000000 std≈68，误报 101010103 std≈14）。"""
+    几乎纯色的 canvas（std<8）直接淘汰，免得常量图在 NCC 里出怪值。
+    早期这里用 std<20 挡「低信息窄条把纯色区匹配成 1.0」，但那个误报
+    来自小 canvas 当模板满图滑窗；改成只允许查询当模板后，小 canvas
+    装不下查询会直接被淘汰，阈值不必那么狠 —— 填了 UI 底色的暗地形图
+    （鳄鱼潭1 std≈18.9）会被 20 误杀。"""
     if qg.shape[0] < 8 or qg.shape[1] < 8 or cg.shape[0] < 8 or cg.shape[1] < 8:
         return None
-    if float(cg.std()) < 20:
+    if float(cg.std()) < 8:
         return None
     qcrops = qcrops or [qg]
     best, bf = -1.0, 1.0
@@ -2755,7 +2778,8 @@ def c_cls_imgsearch(image: str) -> dict:
     游戏是固定高度视口 + 镜头跟随人物滚动（ScrollRect），高 canvas 露出的
     横条位置不固定，所以签名库按顶/中/底多视口各存一份、粗筛取最像的那份；
     精排把查询当模板在缩放后的整张 canvas 里滑窗，x/y 独立多尺度对齐。
-    整窗/整屏截图自动滑窗找画布区域。粗筛 → 多尺度粗排 → 前 15 名密网格精排。"""
+    整窗/整屏截图自动滑窗找画布区域；库图透明区按 alpha 填成 UI 底色
+    （CLS_BG），与游戏显示口径一致。粗筛 → 多尺度粗排 → 前 15 名密网格精排。"""
     if cv2 is None or np is None:
         raise CliError("缺依赖：先跑 python scripts\\deps.py（依赖装在 .pylibs\\ 里）", 1)
     if _cls_w_dir() is None:
@@ -2807,7 +2831,7 @@ def c_cls_imgsearch(image: str) -> dict:
     cand_mids = [str(mids[i]) for i in np.argsort(coarse)[::-1][:60]]
 
     def rough(mid: str):
-        cg = cv2.imread(str(CLS_MMIDX / f"{mid}.png"), cv2.IMREAD_GRAYSCALE)
+        cg = _cls_canvas_gray(mid)
         if cg is None:
             return None
         crop = qcrops[crops_of[mid][0]]
@@ -2820,7 +2844,7 @@ def c_cls_imgsearch(image: str) -> dict:
     top15 = [c[2] for c in s1[:15]]
 
     def refine(mid: str):
-        cg = cv2.imread(str(CLS_MMIDX / f"{mid}.png"), cv2.IMREAD_GRAYSCALE)
+        cg = _cls_canvas_gray(mid)
         if cg is None:
             return None
         best = None
