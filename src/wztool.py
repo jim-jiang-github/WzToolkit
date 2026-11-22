@@ -2633,10 +2633,23 @@ def _cls_qcrops(qg, q=None):
     """查询图候选窗口：纯地形画布直接用；整窗/整屏截图按 2:1 滑窗找画布。
 
     带蓝框的整窗截图先按框线定位 canvas 行，再在行内试几个内缩量——
-    蓝框内还有渐变/背板条，直接整行拿来比会把 0.93 压到 0.7。"""
+    蓝框内还有渐变/背板条，直接整行拿来比会把 0.93 压到 0.7。
+    宽扁图同样给一组四周内缩候选：游戏里截的小地图窗口往往比 bundle
+    canvas 多出几像素渐变条/窗框（怀旧服前置 6 + 底 4）。以前 w/h>1.4
+    直接 return [qg]，等于把 chrome 一起压进 64×64 签名，正确图在粗筛
+    就被挤掉；多给几个内缩量让粗筛挑最像的一块即可。"""
     h, w = qg.shape
     if w / h > 1.4:
-        return [qg]
+        out = []
+        for ym in (0, max(1, round(h * 0.04)), max(1, round(h * 0.08))):
+            for yr in (0, max(1, round(h * 0.04)), max(1, round(h * 0.08))):
+                for xm in (0, max(1, round(w * 0.01)), max(1, round(w * 0.02))):
+                    y1 = h - yr if yr else h
+                    x1 = w - xm if xm else w
+                    c = qg[ym:y1, xm:x1]
+                    if c.shape[0] >= 8 and c.shape[1] >= 16:
+                        out.append(c)
+        return out or [qg]
     out = []
     if q is not None and q.ndim == 3:
         # 窗框蓝线 BGR(153,119,85)：相邻两线最大间隔就是 canvas 行
@@ -2750,6 +2763,17 @@ def c_cls_imgsearch(image: str) -> dict:
         s = 560.0 / q.shape[1]                # 全窗大图不降的话 matchTemplate 要跑分钟级
         q = cv2.resize(q, (560, max(8, int(round(q.shape[0] * s)))),
                        interpolation=cv2.INTER_AREA)
+    # 游戏小地图上叠着 UI 标记（蓝色传送门圈 marks/portal、纯黄玩家点
+    # marks/user），库里 canvas 是纯地形。这几个高饱和小色块会被 NCC 当成
+    # 结构差异，按颜色掩膜抹掉再用邻域补上。阈值收紧到「纯蓝 / 纯黄」，
+    # 避开底部黄绿色草带（R≈150/G≈160/B≈60 不满足）。
+    if q.ndim == 3:
+        bb, gg, rr = q[:, :, 0], q[:, :, 1], q[:, :, 2]
+        mark = (((bb.astype(np.int16) - rr.astype(np.int16)) > 90) & (bb > 150)) \
+             | ((rr > 225) & (gg > 210) & (bb < 70))
+        nm = int(mark.sum())
+        if 0 < nm < q.shape[0] * q.shape[1] * 0.05:
+            q = cv2.inpaint(q, mark.astype(np.uint8) * 255, 3, cv2.INPAINT_TELEA)
     qg = cv2.cvtColor(q, cv2.COLOR_BGR2GRAY)
     qcrops = _cls_qcrops(qg, q)
     qsig = np.stack([_cls_norm64(c).reshape(-1) for c in qcrops])
