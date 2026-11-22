@@ -2813,6 +2813,16 @@ def c_cls_imgsearch(image: str) -> dict:
         if 0 < nm < q.shape[0] * q.shape[1] * 0.05:
             q = cv2.inpaint(q, mark.astype(np.uint8) * 255, 3, cv2.INPAINT_TELEA)
     qg = cv2.cvtColor(q, cv2.COLOR_BGR2GRAY)
+    # 背景归一：贴进来的也可能是库里导出的 PNG（透明区纯黑）或别的截图
+    # 工具，底色和 CLS_BG 差太多会把签名/精排口径错开。四角估一个背景
+    # 灰度，偏离大时只把「接近背景的像素」平移过去，不动地形。
+    corner = np.concatenate((qg[:6, :6].ravel(), qg[:6, -6:].ravel(),
+                             qg[-6:, :6].ravel(), qg[-6:, -6:].ravel()))
+    qbg = float(np.median(corner))
+    if abs(qbg - CLS_BG) > 20:
+        m = np.abs(qg.astype(np.int16) - qbg) < 14
+        qg = qg.copy()
+        qg[m] = np.clip(qg[m].astype(np.int16) + (CLS_BG - qbg), 0, 255).astype(np.uint8)
     qcrops = _cls_qcrops(qg, q)
     qsig = np.stack([_cls_norm64(c).reshape(-1) for c in qcrops])
     qn = float(np.abs(qsig[0]).max())
