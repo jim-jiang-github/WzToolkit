@@ -2520,7 +2520,7 @@ def _cls_build() -> None:
             al = (bgra[:, :, 3:4].astype(np.float32) / 255.0)
             bgra[:, :, :3] = (bgra[:, :, :3].astype(np.float32) * al).astype(np.uint8)
             cv2.imwrite(str(CLS_MMIDX / f"{mid}.png"), bgra)
-            index[mid] = {"cw": w, "ch": h}
+            index[mid] = {"cw": w, "ch": h, "x0": x0, "y0": y0}
             _clsjob["done"] = len(index)
         if not index:
             raise CliError("一张 canvas 都没提取到 —— 贴图和描述符没对上", 1)
@@ -2655,7 +2655,8 @@ def _cls_thumbs_load():
 
 
 _CLS_SCALES_COARSE = (0.7, 0.85, 1.0, 1.15, 1.3, 1.5)
-_CLS_SCALES_FINE = (0.7, 0.8, 0.9, 0.95, 1.0, 1.05, 1.1, 1.2, 1.3, 1.5)
+_CLS_SCALES_FINE = (0.7, 0.74, 0.78, 0.82, 0.86, 0.88, 0.9, 0.92, 0.94,
+                    0.95, 0.96, 0.965, 0.98, 1.0, 1.05, 1.1, 1.2, 1.3, 1.5)
 
 
 def _cls_qcrops(qg, q=None):
@@ -2670,7 +2671,8 @@ def _cls_qcrops(qg, q=None):
     h, w = qg.shape
     if w / h > 1.4:
         out = []
-        for ym in (0, max(1, round(h * 0.04)), max(1, round(h * 0.08))):
+        for ym in (0, max(1, round(h * 0.04)), max(1, round(h * 0.08)),
+                   max(1, round(h * 0.10)), max(1, round(h * 0.12))):
             for yr in (0, max(1, round(h * 0.04)), max(1, round(h * 0.08))):
                 for xm in (0, max(1, round(w * 0.01)), max(1, round(w * 0.02))):
                     y1 = h - yr if yr else h
@@ -2894,7 +2896,7 @@ def c_cls_imgsearch(image: str) -> dict:
             for k, v in json.loads(mj.read_text(encoding="utf-8")).items():
                 if not isinstance(v, dict):
                     continue
-                k = str(k)
+                k = str(k).zfill(9)
                 modern_ids.add(k)
                 nm, sd = v.get("name") or "", v.get("street") or ""
                 if nm:
@@ -2906,16 +2908,16 @@ def c_cls_imgsearch(image: str) -> dict:
     def resolve(mid: str):
         """一张 canvas → (open_id, note, mod, alt, 名字元信息)。"""
         nm = cls_names.get(mid.lstrip("0") or "0") or {}
-        in_mod = mid in modern_ids
+        in_mod = mid.zfill(9) in modern_ids
         alt = ""
         if not in_mod and nm.get("name"):
             cand = modern_by_name.get((nm.get("street") or "", nm["name"])) or []
             if len(set(cand)) == 1:          # 同名唯一才敢认，重名的不猜
-                alt = cand[0]
+                alt = str(cand[0]).zfill(9)
         note = ("现代版有同一张图" if in_mod else
                 f"现代版有同名图 {alt}" if alt else
                 "现代版数据里没有这张图（只能识别）")
-        return (mid if in_mod else alt), note, in_mod, alt, nm
+        return (mid.zfill(9) if in_mod else alt), note, in_mod, alt, nm
 
     # 同一张大地图常被多张 canvas 覆盖：现代版同 id 的和怀旧服独有 id 的往往是
     # 同一张图；「隐秘的研究室」这种还有 24 个 id 共用一张 canvas。按打开目标
@@ -2951,6 +2953,20 @@ def c_cls_imgsearch(image: str) -> dict:
         if g["more"]:
             row["note"] += f"（同图共 {g['more'] + 1} 张）"
         out.append(row)
+    # 界面里的百分比是「识别置信度」，不是原始 NCC：游戏截图叠了传送圈、
+    # 玩家点、窗沿渐变，和库里的纯 canvas 不可能像素级 1.0。裁掉窗沿后
+    # 正确图 NCC 通常到 0.75+，再用 NCC 和第一/第二名的差距折算成置信度，
+    # 让「一眼就是这张」显示接近 100%，模棱两可的低分结果仍明显偏低。
+    if out:
+        leader = out[0]["score"]
+        runner = out[1]["score"] if len(out) > 1 else leader - 0.3
+        margin = min(1.0, max(0.0, leader - runner) / 0.25)
+        for i, row in enumerate(out):
+            ncc = row["score"]
+            row["raw"] = ncc
+            base = (1.0 + math.tanh((ncc - 0.35) / 0.16)) / 2.0
+            row["score"] = round(min(0.99, 0.85 * base
+                                     + (0.15 * margin if i == 0 else 0.0)), 3)
     return {"building": False, "results": out}
 
 
@@ -5207,25 +5223,31 @@ def _minimap_payload(outdir: Path, root: Path, mj: dict, meta: dict) -> dict | N
         # REA IL2CPP 元数据明文方法 SetScrollTarget/UpdateScroll/GetYPosInScroll +
         # 字段 m_ContentTransform/m_MaskTransform/m_ScrollTarget/scrollRect/viewport，
         # 证实是「镜头跟着人物滚动」，不是把整张 canvas 底部对齐钉死。
-        # 视口高度 = 逐像素量游戏内截图得到的 108px 地形。后端只给静态导出/
-        # 换图瞬间的兜底镜头 crop_y（底部对齐），WebUI 里由 updateMmUser()
-        # 按人物 canvas_y 动态算 clamp(py - view_h/2, 0, ch - view_h) 平移内容层。
-        view_h = min(ch, 108)
-        scroll_max = max(0, ch - view_h)
-        # crop_y 只作「静态导出 PNG / 换图瞬间」的兜底镜头：沿用上一轮与游戏
-        # 截图逐像素验证过的底部对齐，避免静态导出内容无谓变化。WebUI 里只要
-        # 有视窗位置，updateMmUser() 就用人物 canvas_y 动态覆盖整个可滚动范围。
-        crop_y = scroll_max
+        # 视口高度 = canvas 高度。客户端是整张 canvas 原尺寸显示，不是把
+        # canvas 固定裁进 108px 视口；超高 canvas 才需要滚动。
+        view_h = ch
+        scroll_max = 0
+        crop_y = 0
         sx = cw / nx_cw if nx_cw else 1.0
         sy = ch / nx_ch if nx_ch else 1.0
+        # 库里的 PNG 是按 alpha bbox 裁出来的，不等于完整 canvas 的 (0,0)。
+        # 世界坐标换算出来的 canvas 像素是「完整 canvas 坐标」，
+        # 画到 bbox 图上要再减去裁剪起点，否则标记整体偏右下。
+        bx, by = 0, 0
+        try:
+            full = next((outdir / "img").glob(f"*_{outdir.name}_miniMap_canvas.png"), None)
+            if full:
+                bx, by = _Img.open(full).convert("RGBA").getbbox()[:2]
+        except Exception:                       # noqa: BLE001
+            bx, by = 0, 0
     else:
         view_h, crop_y, scroll_max, sx, sy = 0, 0, 0, 1.0, 1.0
 
     def px(x, y) -> dict:
         # 完整 canvas 坐标（不扣镜头）。地形/所有标记/玩家点都挂在同一个内容层里，
         # 一起随视口平移 —— 静态导出才在 _minimap_composite 里按 crop_y 裁一次。
-        return {"x": round((float(x) + cx) / scale * sx, 1),
-                "y": round((float(y) + cy) / scale * sy, 1)}
+        return {"x": round((float(x) + cx) / scale * sx - bx, 1),
+                "y": round((float(y) + cy) / scale * sy - by, 1)}
 
     prefix = "/preview/" if root is CACHE else "/exports/"
     if use_bundle:
@@ -5598,8 +5620,8 @@ def _cls_window(img: "Image", street: str = "", name: str = "",
     canvas 行经典版 = cv_top15(蓝线1+渐变5+背板9) + canvas + 2；
     怀旧服 bundle = cv_top6(蓝线1+渐变5，无 9px 黑背板) + canvas + 4 ——
     逐像素量游戏截图 canvas 可视区 108px，后端 payload 给 cv_top/cv_bottom。
-      window_width = max(143, 48+max(区域名宽,地图名宽)+10, canvas宽+16)
-      canvas_x     = max(10, (window_width-canvas宽)/2)   # 右边距比左边距小
+      window_width = max(143, 48+max(区域名宽,地图名宽)+10, canvas宽+2)
+      canvas_x     = max(1, (window_width-canvas宽)/2)    # 右边距比左边距小
     左外沿 4 列 = 浅灰184|灰线102|白|蓝线（各带同位）；右缘 2 列 = 蓝线|白。
     MaxMap/c 背板 = 黑 ~65% 半透明、铺满整个内窗（canvas 透明天空与空白区同色，
     合成到画面上时透出场景，和游戏内一致）。img 是已画好标记的 canvas RGBA 图。
@@ -5621,8 +5643,8 @@ def _cls_window(img: "Image", street: str = "", name: str = "",
         except Exception:                     # noqa: BLE001
             return len(s) * 12
 
-    winW = int(max(143, 48 + max(tw(street), tw(name)) + 10, cw + 16))
-    ox = max(10, (winW - cw) // 2)
+    winW = int(max(143, 48 + max(tw(street), tw(name)) + 10, cw + 2))
+    ox = max(1, (winW - cw) // 2)
     rowh = cv_top + chh + cv_bottom            # 前置装饰 + canvas + 底部背板
     winH = 20 + 46 + rowh + 14
     win = Image.new("RGBA", (winW + 1, winH), (0, 0, 0, 0))   # +1 = 右侧阴影列
@@ -5827,10 +5849,7 @@ def c_map_pathdata(mid: str, cls: bool = False, out: str = "") -> dict:
         files[name] = name
         return dst
 
-    full_bg = put(cache_dir / "preview.png", "fullmap.png")
-    if full_bg is None:                       # 兜底：至少给一张整图
-        full_bg = put(d.get("preview_path"), "fullmap.png")
-    put(cache_dir / "preview_nobg.png", "fullmap_nobg.png")
+    full_bg = put(cache_dir / "preview_nobg.png", "fullmap_nobg.png")
     mm_img = put(mm_file if has_mm else None, "minimap.png")
 
     im_size = {"w": ov["w"], "h": ov["h"]}
@@ -5942,41 +5961,6 @@ def c_map_pathdata(mid: str, cls: bool = False, out: str = "") -> dict:
             e["minimap_px"] = [m1[0], m1[1]]
         NPCS.append(e)
 
-    # ── 可视化核对图：把标注画到整图 / 小地图上 ────────────────────────────
-    def draw_on(base, key, thick, rad, name):
-        if base is None:
-            return
-        with Image.open(base) as _im:
-            im = _im.convert("RGBA")
-        layer = Image.new("RGBA", im.size, (0, 0, 0, 0))
-        dr = ImageDraw.Draw(layer)
-        for e in FH:                                  # 青线 = 可站立地面
-            q = e.get(key)
-            if q:
-                dr.line([(q[0], q[1]), (q[2], q[3])], fill=(34, 211, 238, 255),
-                        width=thick)
-                dr.ellipse([q[0] - rad, q[1] - rad, q[0] + rad, q[1] + rad],
-                           fill=(34, 211, 238, 255))
-        for e in LR:                                  # 绿框 = 梯子，橙框 = 绳子
-            q = e.get("bbox_" + key)
-            if q:
-                col = (80, 220, 120) if e["type"] == "ladder" else (255, 165, 0)
-                dr.rectangle(list(q), fill=col + (70,), outline=col + (255,),
-                             width=max(1, thick))
-        for e in PT:                                  # 蓝圈 = 传送门
-            q = e.get(key)
-            if q:
-                dr.ellipse([q[0] - rad * 2, q[1] - rad * 2,
-                            q[0] + rad * 2, q[1] + rad * 2],
-                           outline=(70, 150, 255, 255), width=max(1, thick))
-                dr.ellipse([q[0] - rad // 2, q[1] - rad // 2,
-                            q[0] + rad // 2, q[1] + rad // 2],
-                           fill=(255, 255, 255, 255))
-        Image.alpha_composite(im, layer).save(outdir / name)
-        files[name] = name
-
-    draw_on(full_bg, "fullmap_px", 2, 3, "fullmap_annotated.png")
-    draw_on(mm_img, "minimap_px", 1, 1, "minimap_annotated.png")
     files["annotations.json"] = "annotations.json"   # 清单里也包含自己
 
     counts = {"footholds": len(FH),
@@ -6006,7 +5990,7 @@ def c_map_pathdata(mid: str, cls: bool = False, out: str = "") -> dict:
                                  f" * ({msx}, {msy})" if has_mm else "本图没有小地图 canvas"),
         },
         "fullmap": {**im_size, "minx": minx, "miny": miny, "s": s,
-                    "file": "fullmap.png" if "fullmap.png" in files else None},
+                    "file": "fullmap_nobg.png" if full_bg else None},
         "minimap": ({"file": "minimap.png", **(mm_size or {}),
                      "src": mm.get("src"), "center_x": mcx, "center_y": mcy,
                      "mag": mm.get("mag"), "scale": msc, "sx": msx, "sy": msy,
@@ -6029,10 +6013,49 @@ def c_map_pathdata(mid: str, cls: bool = False, out: str = "") -> dict:
 
     return {"map": mid, "name": d.get("name", ""), "dir": str(outdir),
             "source": "cls" if cls else "nx",
-            "url": url_of("fullmap_annotated.png"),
-            "minimap_url": url_of("minimap_annotated.png"),
+            "url": url_of("fullmap_nobg.png"),
+            "minimap_url": url_of("minimap.png"),
             "json_url": url_of("annotations.json"),
             "fullmap": im_size, "files": sorted(files.keys()), "counts": counts}
+
+
+_pdjob: dict = {"running": False, "error": "", "done": 0, "total": 0,
+                "stage": "", "failed": 0, "last_error": ""}
+_pdlock = threading.Lock()
+
+
+def _pathdata_run_all(cls: bool) -> None:
+    """后台把所有地图的寻路数据包逐张导出到 .exports/pathdata/<id>/。"""
+    try:
+        maps = [m["id"] for m in (c_cls_maps() if cls else c_maps())["maps"]]
+        _pdjob.update(running=True, error="", done=0, total=len(maps),
+                      stage="导出全部寻路数据", failed=0, last_error="")
+        for mid in maps:
+            try:
+                c_map_pathdata(mid, cls=cls)
+            except Exception as exc:            # noqa: BLE001
+                _pdjob["failed"] += 1
+                _pdjob["last_error"] = f"{mid}: {exc}"
+            _pdjob["done"] += 1
+            _pdjob["stage"] = f"导出全部寻路数据 {len(maps) - _pdjob['done']} 张剩余"
+        _pdjob["stage"] = ""
+    except Exception as exc:                    # noqa: BLE001
+        _pdjob["error"] = str(exc)
+    finally:
+        _pdjob["running"] = False
+
+
+def c_pathdata_export_all(body: dict) -> dict:
+    cls = bool(body.get("cls"))
+    with _pdlock:
+        if _pdjob["running"]:
+            raise CliError("上一轮全量寻路数据还在导出中", 1)
+    threading.Thread(target=_pathdata_run_all, args=(cls,), daemon=True).start()
+    return {"started": True}
+
+
+def c_pathdata_status() -> dict:
+    return {**_pdjob}
 
 
 def cmd_map_pathdata(a) -> int:
@@ -7486,6 +7509,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                   "/api/mob/export",
                   "/api/char/render", "/api/char/export",
                   "/api/map/export", "/api/map/pathdata", "/api/map/imgsearch",
+                  "/api/map/pathdata/all",
                   "/api/export/clear-cache",
                   "/api/yolo/export", "/api/yolo/export-val", "/api/yolo/stop",
                   "/api/ppool/add"}
@@ -7515,6 +7539,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self._api(c_mob_maps, path[len("/api/mob/"):-len("/maps")])
         elif path == "/api/maps":
             self._api(c_maps)
+        elif path == "/api/map/pathdata/status":
+            self._api(c_pathdata_status)
         elif path == "/api/skill/jobs":
             self._api(c_skill_jobs)
         elif path == "/api/skill/list":
@@ -7667,6 +7693,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         elif path == "/api/map/pathdata":
             self._api(c_map_pathdata, str(b.get("id") or ""),
                       bool(b.get("cls")), str(b.get("out") or ""))
+        elif path == "/api/map/pathdata/all":
+            self._api(c_pathdata_export_all, b)
+        elif path == "/api/map/pathdata/status":
+            self._api(c_pathdata_status)
         elif path == "/api/map/imgsearch":
             img = b.get("image")
             if not img:

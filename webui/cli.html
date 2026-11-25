@@ -232,6 +232,7 @@
                    border: 1px solid var(--line); border-radius: 8px; margin-top: 6px;
                    cursor: pointer; }
   .imgpop .isres:hover { border-color: var(--acc); background: #ffffff0a; }
+  .imgpop .isres.op { cursor: pointer; }       /* 现代版结果 / 怀旧服能对上的结果：点开大地图 */
   .imgpop .isres.cls { cursor: default; }      /* 怀旧服独有、现代库也找不到的图：点不开 */
   .imgpop .isres.cls.op { cursor: pointer; }   /* 能对上现代版（同 id 或同名）→ 可打开大地图 */
   .imgpop .isres img { width: 120px; height: 56px; object-fit: contain; flex: none;
@@ -684,8 +685,12 @@
         <div style="position:relative;display:flex;gap:6px;margin-bottom:8px">
           <input type="text" id="q" placeholder="搜索 id 或名字 …" style="flex:1;min-width:0" />
           <button id="imgsearch-btn" title="粘贴截图找地图：截一张游戏里的小地图（或整窗截图），Ctrl+V 粘贴进来直接搜">🖼 找图</button>
+          <button class="mini" id="do-pathdata-all" title="后台逐张导出当前数据源下所有地图的寻路数据包：小地图 canvas + 拼接整图 + 地形/绳梯/传送门/NPC 标注 → .exports/pathdata/&lt;id&gt;/。不用选地图，点这里直接全量导出">🧭 导出全部寻路数据</button>
           <div class="optpop imgpop" id="img-pop" hidden></div>
         </div>
+        <div id="export-all-out" class="row" style="margin:2px 0 6px"></div>
+        <div class="prog-bar" id="pda-bar" hidden><i id="pda-fill"></i></div>
+        <div class="prog-sub muted" id="pda-sub"></div>
         <!-- 地图信息 + 工具按钮：2026-11-20 从右侧 detail 顶部挪到左栏，右侧只留画面 -->
         <div class="maptools" id="maptools" hidden></div>
         <div class="filters" id="filters-map">
@@ -1448,11 +1453,6 @@ let IMGSRC = "mod";     // 数据源：mod = 现代版库，cls = 怀旧服 canv
 function imgPopHTML() {
   return `
     <div class="optgrp">截图找地图：在游戏里截一张<b>小地图地形画布</b>（带窗框的整窗截图也行，会自动定位）</div>
-    <div class="row" style="margin:0 0 6px;align-items:center">
-      <span class="muted" style="font-size:11.5px;margin-right:6px">数据源</span>
-      <button class="mini" id="is-src-mod">现代版</button>
-      <button class="mini" id="is-src-cls">怀旧服</button>
-    </div>
     <div class="is-drop" id="is-drop" tabindex="0">点这里然后 <b>Ctrl+V</b> 粘贴截图<br>或把图片拖进来 / 点击选择文件</div>
     <input type="file" id="is-file" accept="image/*" hidden />
     <img class="is-prev" id="is-prev" hidden />
@@ -1464,11 +1464,8 @@ function imgPopHTML() {
 }
 
 function imgSrcSyncUI(pop) {
-  if (!pop) return;
-  const bm = pop.querySelector("#is-src-mod"), bc = pop.querySelector("#is-src-cls");
-  if (!bm || !bc) return;
-  bm.classList.toggle("primary", IMGSRC === "mod");
-  bc.classList.toggle("primary", IMGSRC === "cls");
+  // 数据源不再手动选：永远跟随右上角当前服（现代库 / 怀旧服）
+  IMGSRC = CLSMODE ? "cls" : "mod";
 }
 
 function imgPopSetImage(dataUrl, pop) {
@@ -1528,7 +1525,7 @@ async function imgDoSearch(seq, pop) {
         : ' <span class="muted" style="font-size:11px">现代版没有这张图</span>';
       return `
       <div class="isres${isCls ? " cls" : ""}${canOpen ? " op" : ""}" data-id="${r.id}" data-open="${r.open || ""}"
-        ${!canOpen ? 'title="现代版数据里没有这张图（怀旧服独有），只能识别出 id"' : (r.alt ? `title="按地图名对上的现代版 ${r.alt}，可能已改版"` : 'title="点开现代版数据里的同一张大地图（导出/预览）"')}
+        ${!canOpen ? 'title="怀旧服独有图：点开怀旧服数据里的大地图"' : (r.alt ? `title="按地图名对上的现代版 ${r.alt}，可能已改版"` : 'title="点开现代版数据里的同一张大地图（导出/预览）"')}
         ${r.desc ? `data-desc="${r.desc.replace(/"/g, "&quot;")}"` : ""}>
         <img src="${r.thumb}" loading="lazy">
         <div style="flex:1;min-width:0">
@@ -1541,10 +1538,9 @@ async function imgDoSearch(seq, pop) {
     for (const el of out.querySelectorAll(".isres")) {
       el.onclick = (e) => {
         e.stopPropagation();
-        // 怀旧服识别结果：能对上现代版（同 id / 同名）就打开它，对不上保持只能识别
-        if (IMGSRC === "cls" && !el.dataset.open) return;
+        // 怀旧服识别结果：有现代版对应图就开现代版；没有也用怀旧服数据开大地图
         pop.hidden = true;
-        (pop._onPick || ((id) => mapLoad(id, true)))(el.dataset.open || el.dataset.id);
+        (pop._onPick || ((id) => mapLoad(id, true, IMGSRC === "cls" && !el.dataset.open)))(el.dataset.open || el.dataset.id);
       };
     }
   } catch (e) {
@@ -1604,11 +1600,8 @@ function bindImgPop(btnId, popId, onPick) {
       rd.onload = () => imgPopSetImage(rd.result, pop);
       rd.readAsDataURL(f);
     };
-    go.onclick = (e2) => { e2.stopPropagation(); ++IMGSEQ; imgDoSearch(IMGSEQ, pop); };
-    const bm = pop.querySelector("#is-src-mod"), bc = pop.querySelector("#is-src-cls");
+    go.onclick = (e2) => { e2.stopPropagation(); imgSrcSyncUI(pop); ++IMGSEQ; imgDoSearch(IMGSEQ, pop); };
     imgSrcSyncUI(pop);
-    bm.onclick = (e2) => { e2.stopPropagation(); IMGSRC = "mod"; imgSrcSyncUI(pop); };
-    bc.onclick = (e2) => { e2.stopPropagation(); IMGSRC = "cls"; imgSrcSyncUI(pop); };
   };
   // 关弹窗时摘掉全局 paste（hidden 变化时触发）
   new MutationObserver(() => {
@@ -3806,7 +3799,7 @@ function bindMinimap(d) {
    位置：UIMiniMap 继承 UIDragElement<PosMINIMAP>，position = Setting<PosMINIMAP>，
          默认值 "(0, 0)" —— 就是游戏视口左上角；拖完写回设置（所以"自定义"= 拖过的位置）。
    尺寸：怀旧服实测（游戏内截图逐像素，101030400 金标准）——
-         窗口宽 = max(143, 58+名宽, canvas宽+16)
+         窗口宽 = max(143, 58+名宽, canvas宽+2)
          结构   = 顶条 20 + 名字条 46 + canvas 行(蓝线1+渐变5+背板9+canvas+背板2) + 底条 14
    标记：MapHelper.img/minimap 官方贴图，(世界坐标 + center) / 2^mag，
          客户端画法 draw(pos-(宽/2,0))：横向居中、顶边对准。 */
@@ -3820,7 +3813,7 @@ function mmTextW(s) {                              // 客户端 Text 用 12px �
 function mmFrame(mm, street, name) {
   // 布局照怀旧服游戏截图 1:1 实测（101030400：canvas 127×134 模板匹配 err1.9，
   // 窗口 x0..142 宽 143 + 最右 1px 半透明阴影列）：
-  //   窗宽 = max(143, 58+max(名宽)+10, canvas宽+16)
+  //   窗宽 = max(143, 58+max(名宽)+10, canvas宽+2)
   //   canvas x = max(10, winW/2-cw/2)（右边距比左边距小，客户端公式如此）
   // 客户端 UIMiniMap.prefab 的 canvas 挂在运行时 RectMask2D 下；逐像素量游戏
   // 截图：canvas 行前置只有 6px（蓝线1+渐变5），没有经典版的 9px 黑背板，
@@ -3828,8 +3821,8 @@ function mmFrame(mm, street, name) {
   // 顶部 9 行地形被裁掉（「小地图上部分没掉了」）。后端给 cv_top/cv_bottom/
   // view_h/crop_y：窗口总高不变，把 9px 黑背板换成 9px 地形。
   const cw = mm.cw, vh = mm.view_h || mm.ch;
-  const winW = Math.max(143, 58 + Math.max(mmTextW(street), mmTextW(name)), cw + 16);
-  const ox = Math.max(10, Math.floor(winW / 2 - cw / 2));
+  const winW = Math.max(143, 58 + Math.max(mmTextW(street), mmTextW(name)), cw + 2);
+  const ox = Math.max(1, Math.floor(winW / 2 - cw / 2));
   const top = mm.cv_top != null ? mm.cv_top : 15;
   const bottom = mm.cv_bottom != null ? mm.cv_bottom : 2;
   const cvH = top + vh + bottom;
@@ -4190,7 +4183,7 @@ async function exportWindow() {
 async function exportPathData() {
   if (!mapRef) return;
   const out = $("#export-out");
-  out.innerHTML = '<span class="muted">导出寻路数据中（整图 + 标注叠图，大图要几秒）…</span>';
+  out.innerHTML = '<span class="muted">导出寻路数据中（整图 + 小地图 + 标注，大图要几秒）…</span>';
   try {
     const d = await api("/api/map/pathdata", {
       method: "POST", headers: { "Content-Type": "application/json" },
@@ -4207,13 +4200,77 @@ async function exportPathData() {
       + `<span class="muted">文件：${(d.files || []).join(" · ")}</span>`;
     const links = [];
     if (d.json_url) links.push(`<a href="${d.json_url}${v}" target="_blank">📄 annotations.json</a>`);
-    if (d.url) links.push(`<a href="${d.url}${v}" target="_blank">🗺 整图标注叠图</a>`);
-    if (d.minimap_url) links.push(`<a href="${d.minimap_url}${v}" target="_blank">🧭 小地图标注叠图</a>`);
+    if (d.url) links.push(`<a href="${d.url}${v}" target="_blank">🗺 整图无背景版</a>`);
+    if (d.minimap_url) links.push(`<a href="${d.minimap_url}${v}" target="_blank">🧭 小地图 canvas</a>`);
     if (links.length) html += `<div class="row" style="margin-top:6px">${links.join(" · ")}</div>`;
-    if (d.url) html += `<img class="expthumb" src="${d.url}${v}" alt="整图标注叠图">`;
+    if (d.url) html += `<img class="expthumb" src="${d.url}${v}" alt="整图无背景版">`;
     out.innerHTML = html;
   } catch (e) { out.innerHTML = `<span class="miss">导出失败：${e.message}</span>`; }
 }
+
+/* 后台全量导出所有地图的寻路数据包，进度挂在导出结果框里轮询显示 */
+async function exportAllPathData() {
+  const out = $("#export-all-out");
+  const bar = $("#pda-bar"), fill = $("#pda-fill"), sub = $("#pda-sub");
+  try {
+    const st0 = await api("/api/map/pathdata/status");
+    if (!st0.running) {
+      await api("/api/map/pathdata/all", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ cls: CLSMODE }),
+      });
+    }
+  } catch (e) { out.innerHTML = `<span class="miss">启动失败：${e.message}</span>`; return; }
+  out.innerHTML = '<span class="muted">全量导出寻路数据已启动…</span>';
+  bar.hidden = false;
+  fill.style.width = "0";
+  const tick = async () => {
+    try {
+      const s = await api("/api/map/pathdata/status");
+      if (!s.running) {
+        bar.hidden = true;
+        sub.textContent = "";
+        out.innerHTML = s.error
+          ? `<span class="miss">导出失败：${esc(s.error)}</span>`
+          : `✅ 全量寻路数据导出完成：成功 <b>${s.total - s.failed}</b> 张 · 失败 <b>${s.failed}</b> 张`
+            + (s.last_error ? `<br><span class="muted">最后一条失败：${esc(s.last_error)}</span>` : "")
+            + `<br><code>.exports/pathdata/</code>`;
+        return;
+      }
+      const pct = s.total ? Math.round(s.done / s.total * 100) : 0;
+      fill.style.width = pct + "%";
+      sub.textContent = s.total
+        ? `${s.stage || "导出中"} · 完成 ${s.done} / ${s.total} · 失败 ${s.failed}`
+        : "准备中…";
+      out.innerHTML = "";
+    } catch (e) { out.innerHTML = `<span class="miss">进度读取失败：${e.message}</span>`; return; }
+    setTimeout(tick, 1000);
+  };
+  tick();
+}
+
+/* 页面打开时如果后台已经在跑，直接接上进度条，不重新点 */
+(async () => {
+  try {
+    const s = await api("/api/map/pathdata/status");
+    if (!s.running) return;
+    const out = $("#export-all-out"), bar = $("#pda-bar"), fill = $("#pda-fill"), sub = $("#pda-sub");
+    bar.hidden = false;
+    const tick = async () => {
+      const s2 = await api("/api/map/pathdata/status");
+      if (!s2.running) { bar.hidden = true; sub.textContent = ""; out.innerHTML = ""; return; }
+      const pct = s2.total ? Math.round(s2.done / s2.total * 100) : 0;
+      fill.style.width = pct + "%";
+      sub.textContent = s2.total
+        ? `${s2.stage || "导出中"} · 完成 ${s2.done} / ${s2.total} · 失败 ${s2.failed}`
+        : "准备中…";
+      setTimeout(tick, 1000);
+    };
+    tick();
+  } catch (e) {}
+})();
+
+$("#do-pathdata-all").onclick = () => exportAllPathData();
 
 $("#wz-table").addEventListener("click", (e) => {
   const t = e.target.closest ? e.target.closest("button") : e.target;
