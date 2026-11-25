@@ -1969,8 +1969,9 @@ def _wzjs_map_lv() -> dict:
 def _map_lv_table(life: dict[str, list[dict]]) -> dict:
     """现代库：life 反向聚合（怪→图）翻成正表 地图id → [min,max] 推荐等级。"""
     st = _mob_stat_table()
-    if not st:
-        return {}
+    # 客户端只有贴图，怪物等级来自服务端表；表覆盖不到的图用 info.lvLimit 兜底
+    #（客户端进图/推荐范围用它，语义上是地图等级限制，不是逐怪等级）。
+    info = _map_info_table()
     out: dict = {}
     for kid, rows in life.items():
         lv = (st.get(kid) or [0])[0]
@@ -1982,6 +1983,66 @@ def _map_lv_table(life: dict[str, list[dict]]) -> dict:
                 pair[0] = lv
             if lv > pair[1]:
                 pair[1] = lv
+    for mid, lv in info.items():
+        if lv <= 0:
+            continue
+        pair = out.setdefault(mid, [lv, lv])
+        if lv < pair[0]:
+            pair[0] = lv
+        if lv > pair[1]:
+            pair[1] = lv
+    return out
+
+
+def _map_info_ready() -> bool:
+    """现代地图 info 表是否已按当前 Map.nx 重建过。"""
+    mapnx = _nx_dir() / "Map.nx"
+    if not mapnx.exists():
+        return False
+    return (CACHE / f"mapinfo_{int(mapnx.stat().st_mtime)}.json").exists()
+
+
+def _map_info_table(log=None) -> dict:
+    """现代 Map.nx 全库 info.lvLimit → {mapid: lv}（按 Map.nx mtime 缓存）。
+
+    单次 info-all 只扫 info 节点，比 mini-all/life-all 快得多；但仍是全库遍历，
+    所以放进「转换缺失数据」任务自动补齐，不要求用户手工生成数据文件。
+    """
+    mapnx = _nx_dir() / "Map.nx"
+    if not mapnx.exists():
+        return {}
+    cache = CACHE / f"mapinfo_{int(mapnx.stat().st_mtime)}.json"
+    if cache.exists():
+        try:
+            data = json.loads(cache.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except (OSError, ValueError):
+            pass
+    out_csv = cache.with_suffix(".csv.tmp")
+    try:
+        out_csv.unlink()
+    except OSError:
+        pass
+    if log:
+        log("提取现代地图等级限制（Map.nx info.lvLimit）…")
+    _run(["nxmap", "info-all", str(out_csv)], mapnx.parent, timeout=1800)
+    out: dict[str, int] = {}
+    with out_csv.open("r", encoding="utf-8-sig", newline="") as f:
+        for row in csv.reader(f):
+            if len(row) < 4 or row[0] == "mapid":
+                continue
+            try:
+                lv = int(row[3])
+            except ValueError:
+                continue
+            if lv > 0:
+                out[row[0]] = lv
+    out_csv.unlink(missing_ok=True)
+    try:
+        cache.write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
     return out
 
 
@@ -5792,7 +5853,7 @@ PATHDATA_VER = 1
 
 
 def c_map_pathdata(mid: str, cls: bool = False, out: str = "") -> dict:
-    """导出当前地图的寻路数据包 → .exports/pathdata/<id>/。
+    """导出当前地图的寻路数据包 → .exports/pathdata/mod|cls/<id>/。
 
     产物：
       fullmap.png            拼接好的整张大图（1:1，带背景，= 客户端把 tiles/objs 拼完的图）
@@ -5815,7 +5876,8 @@ def c_map_pathdata(mid: str, cls: bool = False, out: str = "") -> dict:
     s = float(ov.get("s") or 1.0)
     minx, miny = float(ov["minx"]), float(ov["miny"])
 
-    outdir = Path(out) if out else EXPORTS / "pathdata" / mid
+    source = "cls" if cls else "mod"
+    outdir = Path(out) if out else EXPORTS / "pathdata" / source / mid
     outdir.mkdir(parents=True, exist_ok=True)
 
     def w2f(x, y):
@@ -6012,7 +6074,7 @@ def c_map_pathdata(mid: str, cls: bool = False, out: str = "") -> dict:
             return ""
 
     return {"map": mid, "name": d.get("name", ""), "dir": str(outdir),
-            "source": "cls" if cls else "nx",
+            "source": source,
             "url": url_of("fullmap_nobg.png"),
             "minimap_url": url_of("minimap.png"),
             "json_url": url_of("annotations.json"),
@@ -6020,16 +6082,24 @@ def c_map_pathdata(mid: str, cls: bool = False, out: str = "") -> dict:
 
 
 _pdjob: dict = {"running": False, "error": "", "done": 0, "total": 0,
-                "stage": "", "failed": 0, "last_error": ""}
+                "stage": "", "failed": 0, "last_error": "", "source": ""}
 _pdlock = threading.Lock()
 
 
+def _pathdata_map_ids(cls: bool) -> list[str]:
+    """两套地图库的列表结构本来就不同，这里显式分开取，避免一边改坏另一边。"""
+    if cls:
+        return [str(m["id"]) for m in c_cls_maps()["maps"]]
+    return [str(m) for m in c_maps()["maps"]]
+
+
 def _pathdata_run_all(cls: bool) -> None:
-    """后台把所有地图的寻路数据包逐张导出到 .exports/pathdata/<id>/。"""
+    """后台把当前数据源所有地图的寻路数据包逐张导出到对应分库。"""
     try:
-        maps = [m["id"] for m in (c_cls_maps() if cls else c_maps())["maps"]]
+        maps = _pathdata_map_ids(cls)
         _pdjob.update(running=True, error="", done=0, total=len(maps),
-                      stage="导出全部寻路数据", failed=0, last_error="")
+                      stage="导出全部寻路数据（怀旧服）" if cls else "导出全部寻路数据（现代库）",
+                      failed=0, last_error="", source="cls" if cls else "mod")
         for mid in maps:
             try:
                 c_map_pathdata(mid, cls=cls)
@@ -6050,6 +6120,7 @@ def c_pathdata_export_all(body: dict) -> dict:
     with _pdlock:
         if _pdjob["running"]:
             raise CliError("上一轮全量寻路数据还在导出中", 1)
+    _pdjob["source"] = "cls" if cls else "mod"
     threading.Thread(target=_pathdata_run_all, args=(cls,), daemon=True).start()
     return {"started": True}
 
@@ -7742,6 +7813,7 @@ def _web_convert(names: list[str], force: bool) -> dict:
     # 是这次才转出来的，建池放到 work() 末尾（转换完成后）执行即可覆盖两种
     # 数据源模式；真没有人物素材时建池只记一行失败日志，不阻断其它库。
     pool_todo = not _player_pool_ready()
+    mapinfo_todo = False
     if _cn_mode() is not None:
         paths = {"String.nx": CN_NX / "String.nx", "Map.nx": CN_NX / "Map.nx",
                  "Mob.nx": CN_NX / "Mob.nx", "Character.nx": CN_NX / "Character.nx",
@@ -7760,8 +7832,13 @@ def _web_convert(names: list[str], force: bool) -> dict:
             mapall_todo = bool(_map_all_pending())
         else:
             mapall_todo = "Map.nx" in todo_names     # 本次会转出 Map.nx → 全量必跑
+        # 现代地图等级限制表（info.lvLimit）：Map.nx 换过/新环境没生成就补齐
+        mapinfo_todo = ((_nx_dir() / "Map.nx").exists()
+                        and not _map_info_ready()) \
+                       or "Map.nx" in todo_names
         if not todo_names and not cls_todo and not wzjs_todo \
-                and not dmg_todo and not mapall_todo and not pool_todo:
+                and not dmg_todo and not mapall_todo and not pool_todo \
+                and not mapinfo_todo:
             return {"started": False, "message": "国服数据已转换完成（.cache\\cn）"}
         cn_todo = todo_names
     else:
@@ -7780,6 +7857,8 @@ def _web_convert(names: list[str], force: bool) -> dict:
         total += 1                      # 伤害数字库同上
     if mapall_todo:
         total += 1                      # 全库出图算一项（进度用它自己的 frac 走满）
+    if mapinfo_todo:
+        total += 1                      # 现代地图 info 等级表算一项
     if pool_todo:
         total += 1                      # 玩家外观池算一项
     with _lock:
@@ -7812,6 +7891,12 @@ def _web_convert(names: list[str], force: bool) -> dict:
                     _job["log"].append("接着提取伤害数字库（Effect/BasicEff）…")
                     _dmg_build(lambda s: _job["log"].append(s),
                                stage=lambda s: _job.update(stage=s, frac=0.0))
+                if mapinfo_todo:
+                    try:
+                        _map_info_table(log=lambda s: _job["log"].append(s))
+                    except Exception as exc:   # noqa: BLE001 - 等级兜底不阻断其它库
+                        _job["log"].append(f"现代地图等级表失败：{exc}（列表仍可用，只是部分图没等级）")
+                    _job["done"] += 1
                 if mapall_todo:
                     _job["log"].append(
                         "接着全库出图（每张图的预览缓存；跑完浏览任何图都秒开，"
@@ -7934,6 +8019,12 @@ def _web_reconvert() -> dict:
                     _player_pool_build(log=log, force=True)
                 except Exception as exc:       # noqa: BLE001 - 不阻断后续建库
                     log(f"玩家外观池失败：{exc}（导出仍可跑，会慢些）")
+            # Map.nx 换过/等级表没生成时顺手补齐；已有同源缓存则不重复全库扫
+            if (_nx_dir() / "Map.nx").exists() and not _map_info_ready():
+                try:
+                    _map_info_table(log=log)
+                except Exception as exc:       # noqa: BLE001 - 不阻断后续建库
+                    log(f"现代地图等级表失败：{exc}（列表仍可用，只是部分图没等级）")
             # 强制重建：删掉三处戳，让 mini-all / 兜底 / 签名都重跑
             for name in ("index.meta.json", "auto.meta.json", "thumbs.npz"):
                 f = MMIDX / name
@@ -8368,7 +8459,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("map-pathdata",
                        help="导出寻路数据包（小地图 + 拼接全图 + 地形/绳梯/传送门标注）",
-                       epilog="→ .exports/pathdata/<id>/：fullmap.png（拼接好的整图 1:1）/ "
+                       epilog="→ .exports/pathdata/mod|cls/<id>/：fullmap.png（拼接好的整图 1:1）/ "
                               "fullmap_nobg.png /\n"
                               "minimap.png / annotations.json / fullmap_annotated.png / "
                               "minimap_annotated.png。\n"
@@ -8380,7 +8471,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--cls", action="store_true",
                    help="数据走怀旧服 WZJS 大图库（默认现代 NX 库）")
     p.add_argument("--out", default="", metavar="DIR",
-                   help="输出目录（默认 .exports/pathdata/<id>/）")
+                   help="输出目录（默认 .exports/pathdata/mod|cls/<id>/）")
     _j(p); p.set_defaults(fn=cmd_map_pathdata)
 
     p = sub.add_parser("clear-cache", help="清空 .cache 预览缓存（.exports 不动）")

@@ -339,6 +339,38 @@ static int cmd_portal_all(const std::string & outpath) {
     return 0;
 }
 
+// ---------------------------------------------------------------- 全库地图信息
+// `nxmap info-all <out.csv>`：单进程遍历所有地图，只读 info 里的地图等级限制。
+// 怪物数值在国服服务端才有；现代库没有整只怪等级时，lvLimit 是最可靠的
+// 地图等级兜底（客户端进图/推荐范围用它，不是怪物等级）。
+static int cmd_info_all(const std::string & outpath) {
+    if (!load_cn()) return 2;
+    std::ofstream f(outpath, std::ios::binary);
+    if (!f) {
+        std::cerr << "cannot write: " << outpath << "\n";
+        return 2;
+    }
+    f << "\xEF\xBB\xBF" << "mapid,name,street,lvLimit\n";
+    int maps = 0, with_lv = 0;
+    for_each_map_img([&](nl::node img) {
+            std::string id = stem_of(img.name());
+            const MapName & nm = map_name_of(id);
+            int64_t lv = jget_int(img["info"], "lvLimit");
+            if (lv > 0) ++with_lv;
+            f << csv_esc(id) << "," << csv_esc(nm.name) << ","
+              << csv_esc(nm.street) << "," << lv << "\n";
+            ++maps;
+            if ((maps % 200) == 0) {
+                std::fprintf(stderr, "maps: %d\r", maps);
+                std::fflush(stderr);
+            }
+    });
+    f.close();
+    std::cerr << "\nmaps scanned: " << maps << ", with lvLimit: " << with_lv << "\n";
+    std::cout << "info-all -> " << outpath << "  maps=" << maps << "\n";
+    return 0;
+}
+
 int main(int argc, char ** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "life") == 0)
         return cmd_life();
@@ -346,12 +378,15 @@ int main(int argc, char ** argv) {
         return cmd_mini_all(argv[2]);
     if (argc >= 3 && std::strcmp(argv[1], "portal-all") == 0)
         return cmd_portal_all(argv[2]);
+    if (argc >= 3 && std::strcmp(argv[1], "info-all") == 0)
+        return cmd_info_all(argv[2]);
     if (argc < 3) {
         std::cerr << "usage:\n"
                      "  nxmap <mapid> <outdir>\n"
                      "  nxmap life        # 全库刷怪表 CSV（mapid,mapname,type,id,x,y,fh,mobtime）\n"
                      "  nxmap mini-all <outdir>  # 全库小地图索引（<id>.png + index.json）\n"
-                     "  nxmap portal-all <out.csv>  # 全库传送门表（mapid,pn,pt,x,y,tm）\n";
+                     "  nxmap portal-all <out.csv>  # 全库传送门表（mapid,pn,pt,x,y,tm）\n"
+                     "  nxmap info-all <out.csv>   # 全库地图等级限制表（mapid,name,street,lvLimit）\n";
         return 1;
     }
     const std::string mapid = argv[1];

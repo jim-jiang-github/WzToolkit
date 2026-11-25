@@ -685,7 +685,7 @@
         <div style="position:relative;display:flex;gap:6px;margin-bottom:8px">
           <input type="text" id="q" placeholder="搜索 id 或名字 …" style="flex:1;min-width:0" />
           <button id="imgsearch-btn" title="粘贴截图找地图：截一张游戏里的小地图（或整窗截图），Ctrl+V 粘贴进来直接搜">🖼 找图</button>
-          <button class="mini" id="do-pathdata-all" title="后台逐张导出当前数据源下所有地图的寻路数据包：小地图 canvas + 拼接整图 + 地形/绳梯/传送门/NPC 标注 → .exports/pathdata/&lt;id&gt;/。不用选地图，点这里直接全量导出">🧭 导出全部寻路数据</button>
+          <button class="mini" id="do-pathdata-all" title="后台逐张导出当前数据源下所有地图的寻路数据包：小地图 canvas + 拼接整图 + 地形/绳梯/传送门/NPC 标注 → .exports/pathdata/mod|cls/&lt;id&gt;/。不用选地图，点这里直接全量导出">🧭 导出全部寻路数据</button>
           <div class="optpop imgpop" id="img-pop" hidden></div>
         </div>
         <div id="export-all-out" class="row" style="margin:2px 0 6px"></div>
@@ -995,6 +995,9 @@ let MAP_LV = {};           // 现代库 地图id → [min,max] 推荐等级（�
 let CLS_MAP_LV = {};       // 怀旧服大图库等级表——必须与现代库分开存：
                            // 切「现代库」再切回来时 CLS_MAPS 有缓存不重拉，
                            // 共用一个变量会被现代库的表洗掉，徽标大面积消失
+/* 两套数据源的地图条目统一成 {id,name,street,desc,...}，列表/导出消费方
+   不再假设一边是字符串、一边是对象，避免改怀旧服把现代库字段弄丢。 */
+const modMapEntry = (id) => ({ id: String(id), name: "", street: "", desc: "" });
 let MAPREADY = false, BUSY = false;   // 浏览区锁定状态：数据就绪 && 没有任务在跑
 let EXPDIR = "";   // 导出目录（boot 时由 /api/state 填）
 /* 地图详情区的默认内容（含 #exp-dir 导出目录标签）——必须在此刻先存一份：
@@ -1114,12 +1117,17 @@ function dataModeSync() {
   // 以前这里是 $("#filters-map").hidden = CLSMODE，但 .filters{display:flex}
   // 会盖掉 [hidden]，按钮照样显示却不生效 —— 用户点了没反应就是这个。
   MD.user = false; SK.user = false;     // 换模式：chip 的手动选择不跨模式保留
+  if (MODE === "yolo") {
+    YL.scope = "mob"; YL.win = []; YL.pp = []; YL.sel = -1; YL.mapid = ""; YL.viewKey = null; YL.viewImg = null; YL.cls = CLSMODE;
+    mapRef = null;
+  }
   if (MODE === "map") {
     resetMapTools();          // 换数据模式：右侧回默认提示，左栏别留上一张图的按钮
     $("#detail").innerHTML = CLSMODE ? clsHintHTML() : DETAIL_DEFAULT;
     if (!CLSMODE && $("#exp-dir")) $("#exp-dir").textContent = EXPDIR;
     loadLists();
-  } else if (MODE === "mob") setMdFilt(CLSMODE ? "cls" : "all");
+  } else if (MODE === "yolo") loadLists();
+  else if (MODE === "mob") setMdFilt(CLSMODE ? "cls" : "all");
   else if (MODE === "skill") setSkFilt(CLSMODE ? "cls" : "all");
   $("#mode-hint").textContent = modeHint(MODE);
 }
@@ -1609,7 +1617,7 @@ function bindImgPop(btnId, popId, onPick) {
   }).observe(pop, { attributes: true, attributeFilter: ["hidden"] });
 }
 bindImgPop("imgsearch-btn", "img-pop");          // 地图页：点中结果 → 直接预览地图
-bindImgPop("yl-imgsearch-btn", "yl-img-pop", (id) => yoloPickMap(id));   // YOLO 页：点中结果 → 进该图精调
+bindImgPop("yl-imgsearch-btn", "yl-img-pop", (id, cls) => yoloPickMap(id, cls));   // YOLO 页：点中结果 → 进该图精调
 /* 「📁 选择工作区」：只展开/收起面板，不弹对话框；
    选目录在面板里点路径框（点它弹选文件夹对话框换目录） */
 async function pickDir() {
@@ -1992,7 +2000,7 @@ async function loadLists() {
   }
   try {
     const d = await api("/api/maps");
-    MAPS = d.maps;
+    MAPS = d.maps.map(modMapEntry);
     LIFE = new Set(d.life_maps || []);
     MAP_LV = d.mob_lv || {};
   } catch (e) {}
@@ -2005,7 +2013,7 @@ function mapLvChip(id) {
   const lv = (CLSMODE ? CLS_MAP_LV : MAP_LV)[id];   // 两套表按模式取，互不污染
   if (!lv || lv.length !== 2) return "";
   const tag = lv[0] !== lv[1] ? `${lv[0]}–${lv[1]}` : `${lv[0]}`;
-  return `<span class="lvchip" title="推荐等级（本图怪物等级区间）">Lv.${tag}</span>`;
+  return `<span class="lvchip" title="推荐等级（怪物等级区间；表外地图用 Map.nx info.lvLimit 兜底）">Lv.${tag}</span>`;
 }
 
 function renderList() {
@@ -2035,9 +2043,9 @@ function renderList() {
     return;
   }
   let items = MAPS;
-  if (MAPFILT === "mob") items = items.filter((m) => LIFE.has(m));
-  else if (MAPFILT === "empty") items = items.filter((m) => !LIFE.has(m));
-  if (q) items = items.filter((m) => m.includes(q));
+  if (MAPFILT === "mob") items = items.filter((m) => LIFE.has(m.id));
+  else if (MAPFILT === "empty") items = items.filter((m) => !LIFE.has(m.id));
+  if (q) items = items.filter((m) => m.id.includes(q));
   const top = items.slice(0, 400);
   // 有怪/无怪全都是 5262 张 = 后端没返回刷怪数据（服务还是改代码前起的进程）
   $("#listcount").textContent =
@@ -2045,7 +2053,8 @@ function renderList() {
       ? `${MAPS.length} 张 · 刷怪数据未加载 —— 重启服务后刷新页面`
       : `${items.length} 张`;
   box.innerHTML = top.map((m) =>
-    `<div class="it" data-id="${m}"><span class="id">${m}</span>${mapLvChip(m)}</div>`)
+    `<div class="it" data-id="${m.id}" title="${esc(m.desc || "")}">
+      <span class="id">${m.id}</span><span class="nm">${esc(m.name || "")}</span>${mapLvChip(m.id)}</div>`)
     || '<div class="muted" style="padding:10px">没有匹配（或还没转换 Map.wz）</div>';
   box.querySelectorAll(".it").forEach((el) => {
     el.onclick = () => select(el);
@@ -4015,7 +4024,7 @@ async function _mapLoad(id, preview, cls) {
       <div class="mt-b">
         ${nKinds ? `<button class="mini" id="dex-btn" title="这只地图出现的怪物，带立绘的图鉴">👾 怪物图鉴（${nKinds} 种）</button>` : ""}
         <button class="mini" id="opt-btn" title="显示叠加层与导出选项">⚙ 显示设置</button>
-        <button class="mini" id="do-pathdata" title="导出寻路数据包：小地图 canvas + 拼接好的整张大图 + 地形(foothold)/绳子/梯子/传送门标注 → .exports/pathdata/&lt;id&gt;/；annotations.json 里每类标注同时给世界坐标 / 整图像素 / 小地图像素三套坐标与换算公式，给游戏内识别地形与绳子后自动寻路用">🧭 导出寻路数据</button>
+        <button class="mini" id="do-pathdata" title="导出寻路数据包：小地图 canvas + 拼接好的整张大图 + 地形(foothold)/绳子/梯子/传送门标注 → .exports/pathdata/mod|cls/&lt;id&gt;/；annotations.json 里每类标注同时给世界坐标 / 整图像素 / 小地图像素三套坐标与换算公式，给游戏内识别地形与绳子后自动寻路用">🧭 导出寻路数据</button>
         <button class="primary mini" id="do-export" title="导出 WebUI 里游戏窗口当前显示的那块画面（1366×768，拖动画布到哪就导哪）→ .exports/maps/&lt;id&gt;/window.png；是否带怪物由「显示怪物」开关决定，不显示背景同样生效">导出窗口</button>
       </div>
       <div class="optpop" id="opt-pop" hidden>
@@ -4378,19 +4387,20 @@ const YL = { scope: "mob", win: [], pp: [], viewKey: null, viewImg: null, seed: 
 
 function yoloScopeMaps() {
   if (YL.scope === "cur") return mapRef ? [String(mapRef.id)] : [];
-  if (CLSMODE) {
+  const cls = YL.cls === undefined ? CLSMODE : !!YL.cls;
+  if (cls) {
     const items = CLS_MAPS || [];
     if (YL.scope === "mob") return items.filter((m) => m.mob).map((m) => String(m.id));
     return items.map((m) => String(m.id));
   }
   if (YL.scope === "mob") return [...LIFE].map(String);   // 现代库：LIFE 是有怪 id 集合
-  return MAPS.map(String);
+  return MAPS.map((m) => m.id);
 }
 
 /* 全量导出范围（用户 2026-11-17：导出按钮不再一张一张导，固定导全部有怪地图）：
    怀旧服 = cls 名单里 mob 的地图（339 张）；现代库 = LIFE 有怪 id 集合 */
-function yoloAllMobMaps() {
-  if (CLSMODE) return (CLS_MAPS || []).filter((m) => m.mob).map((m) => String(m.id));
+function yoloAllMobMaps(cls = CLSMODE) {
+  if (cls) return (CLS_MAPS || []).filter((m) => m.mob).map((m) => String(m.id));
   return [...LIFE].map(String);
 }
 
@@ -4496,7 +4506,7 @@ function ylMapList() {
     noLife = !CLS_LIFE;
     if (!noLife) items = items.filter((m) => CLS_LIFE.has(m.id));
   } else {
-    items = MAPS.map((s) => ({ id: s }));
+    items = MAPS;
     if (q) items = items.filter((m) => String(m.id).includes(q));
     noLife = !LIFE.size;
     if (!noLife) items = items.filter((m) => LIFE.has(String(m.id)));
@@ -4510,7 +4520,8 @@ function ylMapList() {
   box.innerHTML = top.map((m) => CLSMODE
     ? `<div class="it" data-id="${m.id}" title="${esc(m.street ? m.street + " · " : "")}${esc(m.desc || "")}">` +
       `<span class="id">${m.id}</span><span class="nm">${esc(m.name || "")}</span>${mapLvChip(m.id)}</div>`
-    : `<div class="it" data-id="${m}"><span class="id">${m}</span>${mapLvChip(m)}</div>`
+    : `<div class="it" data-id="${m.id}" title="${esc(m.desc || "")}">
+        <span class="id">${m.id}</span><span class="nm">${esc(m.name || "")}</span>${mapLvChip(m.id)}</div>`
   ).join("") || '<div class="muted" style="padding:10px">没有匹配</div>';
   box.querySelectorAll(".it").forEach((el) => {
     el.classList.toggle("on", el.dataset.id === cur);   // 当前精调的图高亮
@@ -4518,13 +4529,13 @@ function ylMapList() {
   });
 }
 
-async function yoloPickMap(id) {
+async function yoloPickMap(id, cls) {
   YL.scope = "cur";                                   // 点了某张图 = 进入这张图的精调
   YL.win = []; YL.pp = []; YL.viewKey = null; YL.viewImg = null; YL.mapid = ""; YL.sel = -1;   // 换图：清掉旧窗口/预览缓存
   ylMapList();                                        // 立刻把选中行高亮刷出来
   $("#yl-msg").textContent = `地图 ${id} 渲染中（整图，大图要几秒）…`;
   try {
-    await mapLoad(id, true, CLSMODE);
+    await mapLoad(id, true, cls === undefined ? CLSMODE : !!cls);
   } catch (e) {                                       // noqa: BLE001
     $("#yl-msg").textContent = "⚠ " + (e.message || e);
     return;
@@ -4534,6 +4545,7 @@ async function yoloPickMap(id) {
     return;
   }
   $("#yl-msg").textContent = "";
+  YL.cls = !!mapRef.cls;
   ylCompositeLoad();                                // 初始随机批次（每个红点一套怪/掉落/玩家）
   yoloOpen();                                       // 数据好了 → 采样出框
 }
@@ -4542,10 +4554,11 @@ async function yoloPickMap(id) {
 async function yoloResample() {
   if (!mapRef || !mapData || YL.loading) return;
   const id = String(mapRef.id);
+  YL.cls = !!mapRef.cls;
   YL.loading = true;
   $("#yl-wins").textContent = "采样中…（首次要先渲染整图）";
   try {
-    const d = await api(`/api/yolo/windows?id=${id}&cls=${CLSMODE ? 1 : 0}`
+    const d = await api(`/api/yolo/windows?id=${id}&cls=${YL.cls ? 1 : 0}`
                         + `&size=${encodeURIComponent(YLCFG.size)}`);
     YL.mapid = id;
     YL.win = d.views.map((v) => v.slice());
@@ -4632,7 +4645,7 @@ function ylView() {
       box.style.backgroundPosition = "0 0";
     };
     YL.viewKey = myKey;
-    img.src = `/api/yolo/composite?id=${YL.mapid}&cls=${CLSMODE ? 1 : 0}`
+    img.src = `/api/yolo/composite?id=${YL.mapid}&cls=${YL.cls ? 1 : 0}`
             + `&seed=${YL.seed}:${sel}&l=${w[0]}&t=${w[1]}&w=${w[2]}&h=${w[3]}`;
   }, 120);
 }
@@ -4807,7 +4820,8 @@ async function yoloPoll() {
 }
 
 async function yoloStart() {
-  const maps = yoloAllMobMaps();          // 全量：本数据源全部有怪地图，不再单张导
+  const cls = YL.cls === undefined ? CLSMODE : !!YL.cls;
+  const maps = yoloAllMobMaps(cls);       // 全量：本数据源全部有怪地图，不再单张导
   if (!maps.length) {
     $("#yl-msg").textContent = "地图列表还没加载好（回地图页等列表出来再回来）";
     return;
@@ -4820,7 +4834,7 @@ async function yoloStart() {
   $("#yl-msg").textContent = "";
   try {
     const body = {
-      maps, cls: CLSMODE,
+      maps, cls,
       layouts: YLCFG.lay, size: YLCFG.size, max_views: YLCFG.maxv,
       val_views: YLCFG.valv,
       workers: YLCFG.workers, auto_zip: YLCFG.zip, keepawake: YLCFG.awake,
