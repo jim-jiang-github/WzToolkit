@@ -246,3 +246,9 @@ tmp/
 /run.log
 bin/wztool.exe
 *.tmp
+
+# vendor 第三方库的编译产物（可由上游源码重新编译）
+vendor/**/*.obj
+vendor/**/*.lib
+vendor/**/*.pdb
+vendor/**/*.idb
