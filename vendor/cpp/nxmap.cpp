@@ -443,13 +443,16 @@ int main(int argc, char ** argv) {
     {
         bool first = true;
         nl::node back = img["back"];
-        for (auto it = back.begin(); it != back.end(); ++it) {
-            nl::node b = *it;
+        for (int slot = 0; ; ++slot) {
+            std::string slot_name = std::to_string(slot);
+            nl::node b = back[slot_name.c_str()];
+            if (!b || b.size() == 0) break;
             std::string bs = jget_str(b, "bS");
             int no = static_cast<int>(jget_int(b, "no", 0));
             std::string key = "Back/" + bs + "/back/" + std::to_string(no);
             nl::node bmpnode = nl::nx::Map["Back"][img_name(bs).c_str()]["back"][std::to_string(no).c_str()];
             std::string png = bmpnode ? export_bitmap(bmpnode, key) : "";
+            nl::node originNode = bmpnode;
             // Animated backgrounds keep frames under "ani"; grab frame 0 for now.
             if (png.empty() && jget_int(b, "ani", 0) != 0) {
                 nl::node ani = nl::nx::Map["Back"][img_name(bs).c_str()]["ani"][std::to_string(no).c_str()];
@@ -457,17 +460,27 @@ int main(int argc, char ** argv) {
                 nl::node a0 = ani["0"];
                 if (!a0)
                     for (nl::node ch : ani) { a0 = ch; break; }
-                if (a0) png = export_bitmap(a0, key + "/ani0");
+                if (a0) {
+                    png = export_bitmap(a0, key + "/ani0");
+                    originNode = a0;
+                }
             }
+            nl::node origin;
+            if (originNode)
+                origin = originNode["origin"];
+            int ox = origin ? origin.x() : 0;
+            int oy = origin ? origin.y() : 0;
             if (!first) meta << ",";
             first = false;
             meta << "\n    {\"bS\":\"" << json_escape(bs) << "\",\"no\":" << no
+                 << ",\"slot\":" << slot
                  << ",\"x\":" << jget_int(b, "x") << ",\"y\":" << jget_int(b, "y")
                  << ",\"rx\":" << jget_int(b, "rx") << ",\"ry\":" << jget_int(b, "ry")
                  << ",\"type\":" << jget_int(b, "type") << ",\"a\":" << jget_int(b, "a", 255)
                  << ",\"front\":" << jget_int(b, "front") << ",\"ani\":" << jget_int(b, "ani")
                  << ",\"f\":" << jget_int(b, "f") << ",\"cx\":" << jget_int(b, "cx")
                  << ",\"cy\":" << jget_int(b, "cy")
+                 << ",\"ox\":" << ox << ",\"oy\":" << oy
                  << ",\"img\":\"" << json_escape(png) << "\"}";
         }
         meta << "\n  ],\n";

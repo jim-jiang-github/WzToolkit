@@ -997,7 +997,9 @@ let CLS_MAP_LV = {};       // 怀旧服大图库等级表——必须与现代�
                            // 共用一个变量会被现代库的表洗掉，徽标大面积消失
 /* 两套数据源的地图条目统一成 {id,name,street,desc,...}，列表/导出消费方
    不再假设一边是字符串、一边是对象，避免改怀旧服把现代库字段弄丢。 */
-const modMapEntry = (id) => ({ id: String(id), name: "", street: "", desc: "" });
+const modMapEntry = (m) => typeof m === "string"
+  ? { id: String(m), name: "", street: "", desc: "" }
+  : { name: "", street: "", desc: "", ...m };
 let MAPREADY = false, BUSY = false;   // 浏览区锁定状态：数据就绪 && 没有任务在跑
 let EXPDIR = "";   // 导出目录（boot 时由 /api/state 填）
 /* 地图详情区的默认内容（含 #exp-dir 导出目录标签）——必须在此刻先存一份：
@@ -1311,6 +1313,12 @@ const BK_TILE_X = new Set([1, 2, 3, 4, 5, 6]);
 const BK_TILE_Y = new Set([2, 3, 5, 6]);
 const BK_MOB_H = new Set([4, 6]);
 const BK_MOB_V = new Set([5, 7]);
+/* 现代服 Background::Type 0..7：横/纵铺与滚动组合和经典不同；
+   现代 canvas 还带 origin 锚点，不能再用「图中心」硬对齐。 */
+const MODERN_BK_TILE_X = new Set([1, 3, 4, 6, 7]);
+const MODERN_BK_TILE_Y = new Set([2, 3, 5, 6, 7]);
+const MODERN_BK_MOB_H = new Set([4, 6]);
+const MODERN_BK_MOB_V = new Set([5, 7]);
 let BK = null;          // 当前地图的背景层 [{el,b,w,h,tileX,tileY,nx,ny,pool}]
 let BK_RAF = 0;
 let BK_T0 = 0;          // 滚动型的时间起点（换图重置）
@@ -1324,25 +1332,46 @@ function updateBacks() {
   for (const L of BK) {
     if (!L.ready) continue;                    // 贴图没加载完，onload 里再摆
     const b = L.b, ty = b.type | 0;
-    // 滚动型(4-7)：rx/ry 是速度（rx/16 px/帧@60fps），层钉在屏幕上随时间漂移；
-    // 静止型：screen = x + r×焦点/100 + 半屏（rx=0 钉死屏幕，100 跟世界 1:1）
-    const ax = BK_MOB_H.has(ty) ? b.x + (b.rx / 16) * 60 * t + VPW / 2
-                                : b.x + (b.rx / 100) * fx + VPW / 2;
-    const ay = BK_MOB_V.has(ty) ? b.y + (b.ry / 16) * 60 * t + VPH / 2
-                                : b.y + (b.ry / 100) * fy + VPH / 2;
+    const modern = L.modern === true;
+    const mobH = modern ? MODERN_BK_MOB_H : BK_MOB_H;
+    const mobV = modern ? MODERN_BK_MOB_V : BK_MOB_V;
+    let ax, ay;
+    if (modern) {
+      // 滚动型在现代客户端里仍随镜头 1:1（viewx = 半屏 - 焦点），并叠加自动滚动；
+      // 静止型沿用 rx×焦点/100 + 半屏。
+      ax = mobH.has(ty) ? b.x + VPW / 2 - fx + (b.rx / 16) * 60 * t
+                        : b.x + (b.rx / 100) * fx + VPW / 2;
+      ay = mobV.has(ty) ? b.y + VPH / 2 - fy + (b.ry / 16) * 60 * t
+                        : b.y + (b.ry / 100) * fy + VPH / 2;
+    } else {
+      ax = mobH.has(ty) ? b.x + (b.rx / 16) * 60 * t + VPW / 2
+                        : b.x + (b.rx / 100) * fx + VPW / 2;
+      ay = mobV.has(ty) ? b.y + (b.ry / 16) * 60 * t + VPH / 2
+                        : b.y + (b.ry / 100) * fy + VPH / 2;
+    }
     if (L.el.tagName === "DIV") {
-      // 平铺层：瓦片里贴图居中（锚点 = 图中心）→ 瓦片网格偏移 = 相位 - 步长/2。
-      // f=1：客户端只翻 sprite 内容、锚点格子不动；CSS 用整个 div 的 scaleX(-1)
-      // 会连相位一起镜像，所以水平相位按 VPW-ax 反算补偿
       const mod = (v, m) => ((v % m) + m) % m;
-      const px = b.f ? mod(VPW - ax - L.cw / 2, L.cw)
-                     : (L.tileX ? mod(ax - L.cw / 2, L.cw) : ax - L.w / 2);
-      const py = L.tileY ? mod(ay - L.ch / 2, L.ch) : ay - L.h / 2;
+      let px, py;
+      if (modern) {
+        // 瓦片里已把 origin 放在格子中心，网格相位让 origin 对齐 ax/ay。
+        px = L.tileX ? mod(ax - L.cw / 2, L.cw) : ax - L.cw / 2;
+        py = L.tileY ? mod(ay - L.ch / 2, L.ch) : ay - L.ch / 2;
+      } else {
+        // 经典层：瓦片里贴图居中（锚点 = 图中心）。
+        // f=1 时 CSS 用整个 div 的 scaleX(-1)，水平相位按 VPW-ax 反算补偿。
+        px = b.f ? mod(VPW - ax - L.cw / 2, L.cw)
+                 : (L.tileX ? mod(ax - L.cw / 2, L.cw) : ax - L.w / 2);
+        py = L.tileY ? mod(ay - L.ch / 2, L.ch) : ay - L.h / 2;
+      }
       L.el.style.backgroundPosition = `${px.toFixed(2)}px ${py.toFixed(2)}px`;
     } else {
-      // 单张层（type 0）：锚点 = 图中心
-      L.el.style.transform =
-        `translate3d(${ax - L.w / 2}px, ${ay - L.h / 2}px, 0)` + (b.f ? " scaleX(-1)" : "");
+      if (modern) {
+        // 单张层：客户端按 canvas origin 对齐；modern 的翻转已烘进图片。
+        L.el.style.transform = `translate3d(${ax - L.ox}px, ${ay - L.oy}px, 0)`;
+      } else {
+        L.el.style.transform =
+          `translate3d(${ax - L.w / 2}px, ${ay - L.h / 2}px, 0)` + (b.f ? " scaleX(-1)" : "");
+      }
     }
   }
 }
@@ -1363,8 +1392,12 @@ function buildBacks(d) {
   if (!backBox || !frontBox) return;
   backBox.innerHTML = ""; frontBox.innerHTML = "";
   backBox.style.background = "";
-  const backs = d.back || [];
+  const isModern = d.modern_bg === true && Array.isArray(d.modern_back);
+  const backs = isModern
+    ? d.modern_back.slice().sort((a, b) => (Number(a.slot) || 0) - (Number(b.slot) || 0))
+    : (d.back || []);
   const first = backs.find((b) => b.img);
+  const skyUrl = isModern && d.modern_sky ? d.modern_sky : first && first.url;
   if (first) {
     const im = new Image();
     im.onload = () => {
@@ -1373,14 +1406,16 @@ function buildBacks(d) {
       c.getContext("2d").drawImage(im, 0, 0, 1, 64);   // 横向平均成一竖条
       backBox.style.background = `url(${c.toDataURL()}) 0 0 / 100% 100% no-repeat`;
     };
-    im.src = first.url;
+    im.src = skyUrl;
   }
   const list = [];
   for (const b of backs) {
     if (!b.img) continue;
     const box = b.front == 1 ? frontBox : backBox;
-    const tileX = BK_TILE_X.has(b.type | 0), tileY = BK_TILE_Y.has(b.type | 0);
-    const L = { b, w: 0, h: 0, cw: 0, ch: 0, tileX, tileY, ready: false };
+    const tileX = (isModern ? MODERN_BK_TILE_X : BK_TILE_X).has(b.type | 0);
+    const tileY = (isModern ? MODERN_BK_TILE_Y : BK_TILE_Y).has(b.type | 0);
+    const L = { b, w: 0, h: 0, cw: 0, ch: 0, tileX, tileY,
+                modern: isModern, ox: 0, oy: 0, ready: false };
     if (tileX || tileY) {
       const el = document.createElement("div");
       el.style.backgroundImage = `url(${b.url})`;
@@ -1398,21 +1433,37 @@ function buildBacks(d) {
     const im = new Image();
     im.onload = () => {
       L.w = im.naturalWidth; L.h = im.naturalHeight;
+      const flipped = isModern && !!b.f;
+      L.ox = isModern ? (b.ox == null ? 0 : Number(b.ox)) : L.w / 2;
+      L.oy = isModern ? (b.oy == null ? 0 : Number(b.oy)) : L.h / 2;
+      if (flipped) L.ox = L.w - L.ox;
       // 平铺步长 cx/cy（0 = 贴图尺寸）—— 客户端 MapBackgrounds.cpp:147-152 按贴图
       // 原始尺寸摆、每 cx 一步：cx>图宽留空隙、cx<图宽重叠。CSS background-repeat
       // 只会按 background-size 紧密重复，所以生成一张 cw×ch 的瓦片（贴图居中画进去），
       // 空隙/重叠语义就和客户端一致了
       L.cw = tileX ? (b.cx > 0 ? b.cx : L.w) : L.w;
       L.ch = tileY ? (b.cy > 0 ? b.cy : L.h) : L.h;
+      let srcIm = im;
+      if (flipped) {
+        const mirror = document.createElement("canvas");
+        mirror.width = L.w; mirror.height = L.h;
+        const mctx = mirror.getContext("2d");
+        mctx.translate(L.w, 0);
+        mctx.scale(-1, 1);
+        mctx.drawImage(im, 0, 0);
+        srcIm = mirror;
+      }
       if (L.el.tagName === "DIV") {
         const c = document.createElement("canvas");
         c.width = Math.max(1, L.cw); c.height = Math.max(1, L.ch);
-        c.getContext("2d").drawImage(im, Math.round((L.cw - L.w) / 2),
-                                     Math.round((L.ch - L.h) / 2));
+        c.getContext("2d").drawImage(srcIm, Math.round(L.cw / 2 - L.ox),
+                                     Math.round(L.ch / 2 - L.oy));
         L.el.style.backgroundImage = `url(${c.toDataURL()})`;
         L.el.style.backgroundSize = `${L.cw}px ${L.ch}px`;
         L.el.style.opacity = (b.a == null ? 255 : b.a) / 255;
-        if (b.f) L.el.style.transform = "scaleX(-1)";   // 相位已在 updateBacks 里补偿
+        if (!isModern && b.f) L.el.style.transform = "scaleX(-1)";
+      } else if (flipped) {
+        L.el.src = srcIm.toDataURL();
       }
       L.ready = true;
       updateBacks();
@@ -1440,9 +1491,14 @@ function syncBkVisible() {
       BK.some((L) => BK_MOB_H.has(L.b.type | 0) || BK_MOB_V.has(L.b.type | 0))) bkLoop();
 }
 
+function previewBust(url) {
+  if (!url) return url;
+  return `${url}${url.includes("?") ? "&" : "?"}v=${Date.now()}`;
+}
+
 function bkZoomUrl() {
   const u = (mapData && mapData.preview_url) || "";
-  return OPTS.nobg ? u : u.replace("preview_nobg.png", "preview.png");
+  return previewBust(OPTS.nobg ? u : u.replace("preview_nobg.png", "preview.png"));
 }
 /* 点弹窗外面 = 关闭（「显示设置」「选择工作区」「怪物图鉴」「图片找图」通用；按钮自己的 onclick 已 stopPropagation） */
 document.addEventListener("click", (e) => {
@@ -2045,7 +2101,9 @@ function renderList() {
   let items = MAPS;
   if (MAPFILT === "mob") items = items.filter((m) => LIFE.has(m.id));
   else if (MAPFILT === "empty") items = items.filter((m) => !LIFE.has(m.id));
-  if (q) items = items.filter((m) => m.id.includes(q));
+  if (q) items = items.filter((m) => m.id.includes(q) ||
+    (m.name || "").toLowerCase().includes(q) ||
+    (m.street || "").toLowerCase().includes(q));
   const top = items.slice(0, 400);
   // 有怪/无怪全都是 5262 张 = 后端没返回刷怪数据（服务还是改代码前起的进程）
   $("#listcount").textContent =
@@ -2053,8 +2111,8 @@ function renderList() {
       ? `${MAPS.length} 张 · 刷怪数据未加载 —— 重启服务后刷新页面`
       : `${items.length} 张`;
   box.innerHTML = top.map((m) =>
-    `<div class="it" data-id="${m.id}" title="${esc(m.desc || "")}">
-      <span class="id">${m.id}</span><span class="nm">${esc(m.name || "")}</span>${mapLvChip(m.id)}</div>`)
+    `<div class="it" data-id="${m.id}" title="${esc(m.street ? m.street + " · " : "")}${esc(m.desc || "")}">
+      <span class="id">${m.id}</span><span class="nm">${esc(m.name || "")}</span>${mapLvChip(m.id)}</div>`).join("")
     || '<div class="muted" style="padding:10px">没有匹配（或还没转换 Map.wz）</div>';
   box.querySelectorAll(".it").forEach((el) => {
     el.onclick = () => select(el);
@@ -3780,7 +3838,7 @@ function mzApply() {
 }
 async function mzOpen() {
   if (!mapData) return;
-  $("#mz-img").src = mapData.preview_url + (mapData.mobs ? `?v=${Date.now()}` : "");
+  $("#mz-img").src = previewBust(mapData.preview_url);
   $("#mapzoom").hidden = false;
   $("#mz-dots").innerHTML = await lifeOverlayHTML();
   mzApply();
@@ -4009,8 +4067,7 @@ async function _mapLoad(id, preview, cls) {
     // 链接图：自己的 img 是空的，客户端渲染 link 指向的那张 —— 后端已顺着导出目标图
     const linkNote = d.link
       ? ` <span class="pill" title="这种图自己的 img 是空的，客户端渲染时加载 link 指向的图">链接图 → 画面同 <b>${d.link.to}</b></span>` : "";
-    // 带怪的合成图每次导出都会重新随机布局，URL 不变会被浏览器缓存 → 加缓存戳
-    const pvUrl = d.preview_url + (d.mobs ? `?v=${Date.now()}` : "");
+    const pvUrl = previewBust(d.preview_url);
     const nRope = (d.ladder_rope || []).filter((s) => !s[3]).length;
     const nLad = (d.ladder_rope || []).filter((s) => s[3]).length;
     // 2026-11-20：地图信息 + 工具按钮挪到左栏（箭头所指），右侧 detail 只留游戏画面。
@@ -4181,7 +4238,7 @@ async function exportWindow() {
     });
     const w = d.window || {};
     let html = `✅ 已导出<b>当前视窗</b> <b>${w.w || 1366}×${w.h || 768}</b>（左上角世界坐标 ${w.x},${w.y}）→ <code>${d.preview_path}</code>`;
-    html += `<img class="expthumb" src="${d.preview_url}?v=${Date.now()}">`;
+    html += `<img class="expthumb" src="${previewBust(d.preview_url)}">`;
     out.innerHTML = html;
   } catch (e) { out.innerHTML = `<span class="miss">导出失败：${e.message}</span>`; }
 }
@@ -4507,7 +4564,9 @@ function ylMapList() {
     if (!noLife) items = items.filter((m) => CLS_LIFE.has(m.id));
   } else {
     items = MAPS;
-    if (q) items = items.filter((m) => String(m.id).includes(q));
+    if (q) items = items.filter((m) => String(m.id).includes(q) ||
+      ((m.name || "").toLowerCase().includes(q) ||
+       (m.street || "").toLowerCase().includes(q)));
     noLife = !LIFE.size;
     if (!noLife) items = items.filter((m) => LIFE.has(String(m.id)));
   }
@@ -4520,7 +4579,7 @@ function ylMapList() {
   box.innerHTML = top.map((m) => CLSMODE
     ? `<div class="it" data-id="${m.id}" title="${esc(m.street ? m.street + " · " : "")}${esc(m.desc || "")}">` +
       `<span class="id">${m.id}</span><span class="nm">${esc(m.name || "")}</span>${mapLvChip(m.id)}</div>`
-    : `<div class="it" data-id="${m.id}" title="${esc(m.desc || "")}">
+    : `<div class="it" data-id="${m.id}" title="${esc(m.street ? m.street + " · " : "")}${esc(m.desc || "")}">
         <span class="id">${m.id}</span><span class="nm">${esc(m.name || "")}</span>${mapLvChip(m.id)}</div>`
   ).join("") || '<div class="muted" style="padding:10px">没有匹配</div>';
   box.querySelectorAll(".it").forEach((el) => {
@@ -4574,7 +4633,7 @@ async function yoloResample() {
   const img = $("#yl-mapimg");
   if (img.dataset.mid !== id) {
     img.dataset.mid = id;
-    img.src = mapData.preview_url + (mapData.mobs ? `?v=${Date.now()}` : "");
+    img.src = previewBust(mapData.preview_url);
   }
   ylRender();
 }

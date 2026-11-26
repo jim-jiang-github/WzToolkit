@@ -239,7 +239,8 @@ def _render_mod():
     return mod
 
 
-def _render_preview(map_dir: Path, out_png: Path, no_bg: bool = False) -> dict:
+def _render_preview(map_dir: Path, out_png: Path, no_bg: bool = False,
+                    modern_bg: bool = False) -> dict:
     """按 **真实尺寸（1:1）** 渲染地图 PNG（客户端渲染就是 1:1，缩放由 UI 负责）。
 
     缓存：PNG 旁边写一个同名的 `.meta` 记录渲染参数。早期版本渲染的是缩到 1600 宽的
@@ -252,7 +253,8 @@ def _render_preview(map_dir: Path, out_png: Path, no_bg: bool = False) -> dict:
     # v5 = 撤销 v4 的归并：照客户端 TilesObjs::draw 同层 obj 全画完再画 tile
     #      （z 归并会让 L3/L5 的物件盖住地面瓦片，岩路III/军营实测）
     meta = out_png.with_suffix(".meta")
-    stamp = f"native-1x-v5 no_bg={int(bool(no_bg))}\n"
+    version = "native-1x-v22" if modern_bg else "native-1x-v21"
+    stamp = f"{version} no_bg={int(bool(no_bg))} modern_bg={int(bool(modern_bg))}\n"
     fresh = out_png.exists() and meta.exists() and meta.read_text() == stamp
     if not fresh:
         import tempfile
@@ -264,7 +266,8 @@ def _render_preview(map_dir: Path, out_png: Path, no_bg: bool = False) -> dict:
         os.close(fd)
         try:
             os.unlink(tmp)
-            R.render_file(str(map_dir), str(tmp), max_width=None, no_bg=no_bg)
+            R.render_file(str(map_dir), str(tmp), max_width=None, no_bg=no_bg,
+                          modern_bg=modern_bg)
             os.replace(tmp, out_png)
             meta.write_text(stamp)
         except Exception:
@@ -1103,9 +1106,16 @@ def c_maps() -> dict:
         # 「有怪的图」：life 反向聚合里出现过的 mapid（只算 m=mob，npc 不算）
         life = life_index(mapnx.parent, mapnx)
         life_maps = sorted({m["mapid"] for rows in life.values() for m in rows})
-        # 每张图的推荐等级区间（列表行徽标 + 排序参考）
-        _lists.update(key=key, maps=ids, life_maps=life_maps, mob_lv=_map_lv_table(life))
-    return {"maps": _lists["maps"], "life_maps": _lists.get("life_maps", []),
+        # 地图列表和怀旧服同款：id + 中文名；info 表同时提供 lvLimit 兜底
+        info = _map_info_records()
+        rows = [{"id": mid,
+                 "name": (info.get(mid) or {}).get("name", ""),
+                 "street": (info.get(mid) or {}).get("street", ""),
+                 "desc": ""} for mid in ids]
+        _lists.update(key=key, maps=ids, map_rows=rows, life_maps=life_maps,
+                      mob_lv=_map_lv_table(life))
+    return {"maps": _lists.get("map_rows", _lists["maps"]),
+            "life_maps": _lists.get("life_maps", []),
             "mob_lv": _lists.get("mob_lv", {})}
 
 
@@ -1999,19 +2009,20 @@ def _map_info_ready() -> bool:
     mapnx = _nx_dir() / "Map.nx"
     if not mapnx.exists():
         return False
-    return (CACHE / f"mapinfo_{int(mapnx.stat().st_mtime)}.json").exists()
+    return (CACHE / f"mapinfo2_{int(mapnx.stat().st_mtime)}.json").exists()
 
 
-def _map_info_table(log=None) -> dict:
-    """现代 Map.nx 全库 info.lvLimit → {mapid: lv}（按 Map.nx mtime 缓存）。
+def _map_info_records(log=None) -> dict:
+    """现代 Map.nx 全库 info → {mapid: {name,street,lv}}（按 Map.nx mtime 缓存）。
 
     单次 info-all 只扫 info 节点，比 mini-all/life-all 快得多；但仍是全库遍历，
     所以放进「转换缺失数据」任务自动补齐，不要求用户手工生成数据文件。
+    地图列表要和怀旧服同款显示 id + 中文名，所以这里顺便把名表一起落缓存。
     """
     mapnx = _nx_dir() / "Map.nx"
     if not mapnx.exists():
         return {}
-    cache = CACHE / f"mapinfo_{int(mapnx.stat().st_mtime)}.json"
+    cache = CACHE / f"mapinfo2_{int(mapnx.stat().st_mtime)}.json"
     if cache.exists():
         try:
             data = json.loads(cache.read_text(encoding="utf-8"))
@@ -2025,9 +2036,9 @@ def _map_info_table(log=None) -> dict:
     except OSError:
         pass
     if log:
-        log("提取现代地图等级限制（Map.nx info.lvLimit）…")
+        log("提取现代地图名表和等级限制（Map.nx info）…")
     _run(["nxmap", "info-all", str(out_csv)], mapnx.parent, timeout=1800)
-    out: dict[str, int] = {}
+    out: dict[str, dict] = {}
     with out_csv.open("r", encoding="utf-8-sig", newline="") as f:
         for row in csv.reader(f):
             if len(row) < 4 or row[0] == "mapid":
@@ -2035,15 +2046,20 @@ def _map_info_table(log=None) -> dict:
             try:
                 lv = int(row[3])
             except ValueError:
-                continue
-            if lv > 0:
-                out[row[0]] = lv
+                lv = 0
+            out[row[0]] = {"name": row[1], "street": row[2], "lv": lv}
     out_csv.unlink(missing_ok=True)
     try:
         cache.write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
     except OSError:
         pass
     return out
+
+
+def _map_info_table(log=None) -> dict:
+    """等级兜底专用视图：{mapid: lv}（数据来自 _map_info_records）。"""
+    return {mid: int(rec.get("lv") or 0)
+            for mid, rec in _map_info_records(log=log).items()}
 
 
 def _wzjs_registry(w: Path, progress=None) -> dict:
@@ -4985,11 +5001,16 @@ def c_ppool_add(body: dict) -> dict:
 
 def _map_cache_fresh(outdir: Path) -> bool:
     """导出缓存是否还能用：map.json 可解析且带 miniMap（旧版 nxmap 不导小地图），
-    且数据源戳一致（换了数据源——比如从 v0.83 换国服——旧缓存全部视为过期）。"""
+    且数据源戳一致（换了数据源——比如从 v0.83 换国服——旧缓存全部视为过期）。
+    现代服背景还需要 canvas origin（ox/oy）和客户端绘制序号（slot），
+    旧转换结果没有这些字段，一律重转。"""
     try:
         mj = json.loads((outdir / "map.json").read_text(encoding="utf-8"))
         if "miniMap" not in mj:
             return False
+        for slot, b in enumerate(mj.get("back", [])):
+            if "ox" not in b or "oy" not in b or b.get("slot") != slot:
+                return False
         stamp = outdir / ".srcstamp"
         return stamp.read_text().strip() == str((_nx_dir() / "Map.nx").stat().st_mtime)
     except Exception:
@@ -5073,7 +5094,7 @@ def c_map_export(mid: str, preview: bool = False, mobs: bool = False,
 
     return _map_export_inner(ws, mid, preview, mobs, density, view, visited,
                              seed=seed, outdir=outdir, mj=mj, no_bg=no_bg,
-                             drops=drops)
+                             drops=drops, modern_bg=True)
 
 
 def _cls_map_export(mid: str, preview: bool, mobs: bool, density: int,
@@ -5273,6 +5294,9 @@ def _minimap_payload(outdir: Path, root: Path, mj: dict, meta: dict) -> dict | N
         scale = 1.0
     cx, cy = float(mm.get("centerX", 0)), float(mm.get("centerY", 0))
 
+    # 现代 NX canvas 直接以 (0,0) 对齐；怀旧服 bundle canvas 是 alpha bbox 裁剪图，
+    # 才会在 use_bundle 分支里换算裁剪起点。这里先给共用坐标函数兜底初值。
+    bx, by = 0, 0
     if use_bundle:
         try:
             from PIL import Image as _Img
@@ -5294,7 +5318,6 @@ def _minimap_payload(outdir: Path, root: Path, mj: dict, meta: dict) -> dict | N
         # 库里的 PNG 是按 alpha bbox 裁出来的，不等于完整 canvas 的 (0,0)。
         # 世界坐标换算出来的 canvas 像素是「完整 canvas 坐标」，
         # 画到 bbox 图上要再减去裁剪起点，否则标记整体偏右下。
-        bx, by = 0, 0
         try:
             full = next((outdir / "img").glob(f"*_{outdir.name}_miniMap_canvas.png"), None)
             if full:
@@ -5468,13 +5491,41 @@ def _map_vr(outdir: Path, mj: dict) -> dict | None:
             "top": min(ys) - 300, "bottom": bot}
 
 
+def _modern_back_payload(outdir: Path, backs: list, R, ground_y: int) -> tuple[list, str | None]:
+    """把现代服背景转换成前端可直接绘制的独立资产；经典 back 原样保留。"""
+    store = R.ModernTexStore([str(outdir / "img")])
+    asset_dir = outdir / "modern_bg" / "img"
+    asset_prefix = _res_url(asset_dir)
+    payload: list[dict] = []
+    sky: str | None = None
+    for slot, b in enumerate(backs):
+        if not b.get("img"):
+            continue
+        name = str(b["img"])
+        path = asset_dir / name
+        if not path.exists():
+            asset_dir.mkdir(parents=True, exist_ok=True)
+            tex = store.get(name)
+            if tex is None:
+                continue
+            tex.save(path)
+        payload.append({**b,
+                        "slot": int(b.get("slot", slot)),
+                        "ox": float(b.get("ox", 0)),
+                        "oy": float(b.get("oy", 0)),
+                        "url": f"{asset_prefix}/{name}?v={int(path.stat().st_mtime)}"})
+    payload.sort(key=lambda b: int(b.get("slot", 0)))
+    return payload, sky
+
+
 def _map_export_inner(ws: Path, mid: str, preview: bool, mobs: bool, density: int,
                       view: tuple | None, visited: set,
                       seed: str | None = None,
                       outdir: Path | None = None, mj: dict | None = None,
                       no_bg: bool = False,
                       drops: bool = False,
-                      players: bool = False) -> dict:
+                      players: bool = False,
+                      modern_bg: bool = False) -> dict:
     root = CACHE if preview else EXPORTS
     if outdir is None:
         outdir = (root / "map" / mid) if preview else (EXPORTS / "maps" / mid)
@@ -5489,11 +5540,12 @@ def _map_export_inner(ws: Path, mid: str, preview: bool, mobs: bool, density: in
     # 无背景版单独一个文件名：预览图是按文件是否存在来复用的，
     # 两种版本共用一个名字会互相命中缓存
     png = outdir / ("preview_nobg.png" if no_bg else "preview.png")
-    size = _render_preview(outdir, png, no_bg=no_bg)
+    size = _render_preview(outdir, png, no_bg=no_bg, modern_bg=modern_bg)
     if preview and no_bg:
         # 前端底图恒用无背景版（背景由视差层现画）；「点开放大查看」整图
         # 仍是烤好背景的版本 → 两个版本都渲染（都有缓存，只有首次慢）
-        _render_preview(outdir, outdir / "preview.png", no_bg=False)
+        _render_preview(outdir, outdir / "preview.png", no_bg=False,
+                        modern_bg=modern_bg)
     life = [l for l in mj.get("life", []) if l.get("type") == "m"]
     kinds = sorted({str(l.get("id", "")).lstrip("0") for l in life})
     mobnx = _nx_dir() / "Mob.nx"
@@ -5509,6 +5561,7 @@ def _map_export_inner(ws: Path, mid: str, preview: bool, mobs: bool, density: in
         return lv
     # 刷怪点叠加：overlay 必须和渲染实际用的一致（render_file pad=40、1:1 不缩放）
     R = _render_mod()
+    modern_ground_y = R.modern_horizon_y(mj) if modern_bg else None
     minx, miny, bw, bh = R.map_bounds(mj)
     minx -= 40; miny -= 40; bw += 80; bh += 80
     s = 1.0                      # 1:1 真实尺寸
@@ -5555,8 +5608,18 @@ def _map_export_inner(ws: Path, mid: str, preview: bool, mobs: bool, density: in
     # 背景层元数据：前端按客户端视差公式把 back 画成屏幕空间层（跟镜头走）。
     # 图片文件在导出目录 img/ 下，直接用 /preview/ 或 /exports/ 静态路由取
     img_prefix = _res_url(outdir / "img")
+    back_rows = mj.get("back", [])
+    if modern_bg:
+        back_rows = sorted(back_rows, key=lambda b: int(b.get("slot", 0)))
     result["back"] = [{**b, "url": f"{img_prefix}/{b['img']}"}
-                      for b in mj.get("back", []) if b.get("img")]
+                      for b in back_rows if b.get("img")]
+    if modern_bg:
+        modern_back, modern_sky = _modern_back_payload(
+            outdir, mj.get("back", []), R, modern_ground_y)
+        result["modern_bg"] = True
+        result["modern_back"] = modern_back
+        if modern_sky:
+            result["modern_sky"] = modern_sky
     # 导出图带怪物：把怪沿地面随机散布合成进预览图（preview_mobs.png）
     use_seed = str(seed) if seed else f"{mid}:{random.randrange(1 << 30):x}"
     places: list[dict] = []
@@ -5635,8 +5698,21 @@ def _map_export_inner(ws: Path, mid: str, preview: bool, mobs: bool, density: in
             # 背景照客户端 MapBackgrounds::draw 现画：焦点 = 视窗中心的世界坐标。
             # 背景是屏幕空间层跟镜头走，不能再从烤死背景的全图上裁
             _render_preview(outdir, base_png, no_bg=True)
-            R.draw_backs_view(canvas, mj.get("back", []), R.TexStore([str(outdir / "img")]),
-                              vx + VIEW_W / 2, vy + VIEW_H / 2, VIEW_W, VIEW_H, front=0)
+            tex_store = (R.ModernTexStore([str(outdir / "img")])
+                         if modern_bg else R.TexStore([str(outdir / "img")]))
+
+            def _draw_view_backs(front: int) -> None:
+                if modern_bg:
+                    R.draw_modern_backs_view(canvas, mj.get("back", []), tex_store,
+                                             vx + VIEW_W / 2, vy + VIEW_H / 2,
+                                             VIEW_W, VIEW_H, front=front,
+                                             ground_y=modern_ground_y)
+                else:
+                    R.draw_backs_view(canvas, mj.get("back", []), tex_store,
+                                      vx + VIEW_W / 2, vy + VIEW_H / 2,
+                                      VIEW_W, VIEW_H, front=front)
+
+            _draw_view_backs(0)
         # 窗口底图：带怪/带掉落/带玩家用合成结果（已在 nobg 底图上），否则就是 nobg 底图
         src_path = (Path(result["preview_path"])
                     if (result.get("mobs") or result.get("drops")
@@ -5651,8 +5727,7 @@ def _map_export_inner(ws: Path, mid: str, preview: bool, mobs: bool, density: in
             # 现画的视差背景层擦掉（paste 会连 alpha 一起覆盖成透明黑）
             canvas.alpha_composite(src.crop((sx0, sy0, sx1, sy1)), (sx0 - left, sy0 - top))
         if not no_bg:
-            R.draw_backs_view(canvas, mj.get("back", []), R.TexStore([str(outdir / "img")]),
-                              vx + VIEW_W / 2, vy + VIEW_H / 2, VIEW_W, VIEW_H, front=1)
+            _draw_view_backs(1)
         out_png = outdir / ("window_nobg.png" if no_bg else "window.png")
         canvas.convert("RGBA" if no_bg else "RGB").save(out_png)
         result["preview"] = {"w": VIEW_W, "h": VIEW_H}

@@ -44,6 +44,10 @@ class TexStore:
         return img
 
 
+class ModernTexStore(TexStore):
+    """现代服窗口渲染专用：不改贴图，只保证数据和经典渲染分开。"""
+
+
 # ---------------------------------------------------------------- 背景平铺
 
 
@@ -54,6 +58,13 @@ class TexStore:
 #   丘陵/云层是 1024×h 的横条带，type=1/4 只横铺，纵铺会重复出多层山。
 BACK_TILE_X = {1, 2, 3, 4, 5, 6}
 BACK_TILE_Y = {2, 3, 5, 6}
+
+# 现代服客户端 Background::Type（0..7）：0 单张 / 1 横铺 / 2 纵铺 / 3 双向铺 /
+# 4 横铺+横滚 / 5 纵铺+纵滚 / 6 双向铺+横滚 / 7 双向铺+纵滚。
+MODERN_BACK_TILE_X = {1, 3, 4, 6, 7}
+MODERN_BACK_TILE_Y = {2, 3, 5, 6, 7}
+MODERN_BACK_MOBILE_H = {4, 6}
+MODERN_BACK_MOBILE_V = {5, 7}
 
 
 def _paste_tiled(canvas, tex, x0, y0, step_x, step_y, w, h, alpha, clip):
@@ -119,6 +130,170 @@ def _paste_clip(canvas, im, left, top):
     canvas.alpha_composite(im.crop((cx0 - x0, cy0 - y0, cx1 - x0, cy1 - y0)), (cx0, cy0))
 
 
+def _modern_is_hill(tex: Image.Image) -> bool:
+    """现代远山/浮岛贴图以绿色山体为主；云、山脊和天空条都不属于这一类。"""
+    src = tex.load()
+    green, total = 0, 0
+    for y in range(0, tex.height, 4):
+        for x in range(0, tex.width, 4):
+            red, grn, blu, alpha = src[x, y]
+            if alpha and grn > red + 25 and grn > blu + 15:
+                green += 1
+            total += 1
+    return bool(total) and green / total >= 0.08
+
+
+def _modern_keep_major_components(im: Image.Image) -> None:
+    """保留上半部的山体连通块，删掉下方倒影和零散噪点。"""
+    width, height = im.size
+    pixels = im.load()
+    seen = bytearray(width * height)
+    components: list[list[int]] = []
+    for start in range(width * height):
+        if seen[start] or not pixels[start % width, start // width][3]:
+            continue
+        stack = [start]
+        component = []
+        seen[start] = 1
+        while stack:
+            index = stack.pop()
+            component.append(index)
+            x, y = index % width, index // width
+            for nx, ny in ((x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)):
+                if nx < 0 or nx >= width or ny < 0 or ny >= height:
+                    continue
+                neighbor = ny * width + nx
+                if seen[neighbor] or not pixels[nx, ny][3]:
+                    continue
+                seen[neighbor] = 1
+                stack.append(neighbor)
+        components.append(component)
+    if not components:
+        return
+    largest_size = max(len(component) for component in components)
+    min_size = max(64, int(largest_size * 0.03))
+    keep = bytearray(width * height)
+    for component in components:
+        top = min(index // width for index in component)
+        if len(component) >= min_size and top < height * 0.5:
+            for index in component:
+                keep[index] = 1
+    for index in range(width * height):
+        x, y = index % width, index // width
+        red, grn, blu, alpha = pixels[x, y]
+        if alpha and not keep[index]:
+            pixels[x, y] = (red, grn, blu, 0)
+
+
+def _modern_bg_cutout(tex: Image.Image) -> Image.Image:
+    """现代山丘贴图常带不透明蓝天底；全景叠到另一层天空时会露出矩形底板。"""
+    if not _modern_is_hill(tex):
+        return tex
+    src = tex.load()
+    edge = max(2, min(8, tex.width // 32))
+    sky_rows = []
+    sky = (70, 160, 220)
+    for y in range(tex.height):
+        samples = [src[x, y] for x in range(edge)]
+        samples += [src[x, y] for x in range(tex.width - edge, tex.width)]
+        blues = [(r, g, b) for r, g, b, a in samples
+                 if a and r < 180 and b > r + 25 and b >= g]
+        if blues:
+            blues.sort()
+            sky = blues[len(blues) // 2]
+        sky_rows.append(sky)
+    im = tex.copy()
+    dst = im.load()
+    for y in range(tex.height):
+        red0, grn0, blu0 = sky_rows[y]
+        for x in range(tex.width):
+            red, grn, blu, alpha = src[x, y]
+            if not alpha:
+                continue
+            dist = ((red - red0) ** 2 + (grn - grn0) ** 2
+                    + (blu - blu0) ** 2) ** 0.5
+            if dist < 42:
+                dst[x, y] = (red, grn, blu, 0)
+            elif dist < 70:
+                dst[x, y] = (red, grn, blu, int(alpha * (dist - 42) / 28))
+    _modern_keep_major_components(im)
+    solid_bottom = _modern_hill_visual_bottom(im, 0.20)
+    fade = 12
+    for y in range(solid_bottom + 1, tex.height):
+        keep = max(0.0, 1.0 - (y - solid_bottom) / fade)
+        for x in range(tex.width):
+            red, grn, blu, alpha = dst[x, y]
+            if alpha:
+                dst[x, y] = (red, grn, blu, int(alpha * keep))
+    return im
+
+
+def _modern_sky_gradient(backs, store, size):
+    """取现代服的窄条天空素材，按行平均后拉伸成无缝渐变。"""
+    t0 = None
+    for b in reversed(backs):
+        candidate = store.get(b.get("img", ""))
+        if candidate is not None and candidate.height >= candidate.width * 2:
+            t0 = candidate
+            break
+    if t0 is None and backs:
+        t0 = store.get(backs[0].get("img", ""))
+    if t0 is None:
+        return None
+    rows = []
+    for y0 in range(0, t0.height, 16):
+        box = (0, y0, t0.width, min(t0.height, y0 + 16))
+        rows.append(t0.crop(box).resize((1, 1), Image.BOX).getpixel((0, 0)))
+    row = Image.new("RGBA", (1, len(rows)), (255, 255, 255, 255))
+    for idx, px in enumerate(rows):
+        row.putpixel((0, idx), px)
+    return row.resize(size, Image.BILINEAR)
+
+
+def _modern_skip_back(tex: Image.Image) -> bool:
+    """纵向天空条与极细蓝色分隔条都不能再按视差贴图直接铺。"""
+    return (tex.height >= tex.width * 2
+            or (tex.height <= 16 and tex.width >= tex.height * 8))
+
+
+def _modern_bottom_fade(tex: Image.Image) -> Image.Image:
+    """现代云层/远山底边常是纯色硬边，叠到整屏渐变时柔化下沿。"""
+    if tex.height < 32:
+        return tex
+    im = tex.copy()
+    pixels = im.load()
+    fade = max(16, tex.height // 5)
+    for y in range(tex.height - fade, tex.height):
+        keep = (tex.height - y) / fade
+        for x in range(tex.width):
+            red, grn, blu, alpha = pixels[x, y]
+            if alpha:
+                pixels[x, y] = (red, grn, blu, int(alpha * keep))
+    return im
+
+
+def _modern_hill_image(tex: Image.Image, back: dict) -> Image.Image:
+    im = (tex.transpose(Image.FLIP_LEFT_RIGHT)
+          if int(back.get("f", 0)) == 1 else tex)
+    alpha = int(back.get("a", 255))
+    if alpha < 255:
+        im = im.copy()
+        im.putalpha(im.getchannel("A").point(lambda value: value * alpha // 255))
+    return im
+
+
+def _modern_hill_visual_bottom(im: Image.Image, ratio: float = 0.125) -> int:
+    """山体主体的最低稠密行；道路和水面反光不算山脚。"""
+    pixels = im.load()
+    threshold = max(1, int(im.width * ratio))
+    bottom = im.height - 1
+    for y in range(im.height):
+        opaque = sum(1 for x in range(im.width) if pixels[x, y][3] > 32)
+        if opaque >= threshold:
+            bottom = y
+    return bottom
+
+
 def draw_backs_view(canvas, backs, store, fx, fy, vw, vh, front=None, t=0.0):
     """把 back 层画进一个 vw×vh 的「摄像机视窗」画布 —— 与客户端
     Gameplay/MapleMap/MapBackgrounds.cpp 的 draw() 同一套公式。
@@ -131,7 +306,7 @@ def draw_backs_view(canvas, backs, store, fx, fy, vw, vh, front=None, t=0.0):
       f 水平翻转；a 透明度(0-255)。
     front=None 画全部；0 只画背景层（世界内容之下）；1 只画前景层（世界内容之上）。
     """
-    for b in backs:
+    for b in sorted(backs, key=lambda b: int(b.get("slot", 0))):
         if front is not None and int(b.get("front", 0)) != front:
             continue
         tex = store.get(b.get("img", ""))
@@ -175,6 +350,64 @@ def draw_backs_view(canvas, backs, store, fx, fy, vw, vh, front=None, t=0.0):
                 _paste_clip(canvas, im, ax - w / 2, ay - h / 2)
 
 
+def draw_modern_backs_view(canvas, backs, store, fx, fy, vw, vh, front=None, t=0.0,
+                           ground_y: float | None = None):
+    """现代服窗口背景：按客户端 MapBackgrounds::draw 的 origin 锚点排列。
+
+    与经典 draw_backs_view 完全分开，只在现代链路调用；经典语义保持不变。
+    """
+    for b in backs:
+        if front is not None and int(b.get("front", 0)) != front:
+            continue
+        tex = store.get(b.get("img", ""))
+        if tex is None:
+            continue
+        ty = int(b.get("type", 0))
+        if ty < 0 or ty > 7:
+            ty = 0
+        a = int(b.get("a", 255))
+        flipped = int(b.get("f", 0)) == 1
+        im = tex.transpose(Image.FLIP_LEFT_RIGHT) if flipped else tex
+        if a < 255:
+            im = im.copy()
+            im.putalpha(im.getchannel("A").point(lambda v: v * a // 255))
+        w, h = im.size
+        cx = int(b.get("cx", 0)) or w or 1
+        cy = int(b.get("cy", 0)) or h or 1
+        ox = float(b.get("ox", 0))
+        oy = float(b.get("oy", 0))
+        if flipped:
+            ox = w - ox
+        rx = float(b.get("rx", 0))
+        ry = float(b.get("ry", 0))
+        if ty in MODERN_BACK_MOBILE_H:
+            x = float(b.get("x", 0)) + (vw / 2 - fx) + rx / 16 * 60 * t
+        else:
+            x = float(b.get("x", 0)) + rx * fx / 100 + vw / 2
+        if ty in MODERN_BACK_MOBILE_V:
+            y = float(b.get("y", 0)) + (vh / 2 - fy) + ry / 16 * 60 * t
+        else:
+            y = float(b.get("y", 0)) + ry * fy / 100 + vh / 2
+        tile_x = ty in MODERN_BACK_TILE_X
+        tile_y = ty in MODERN_BACK_TILE_Y
+
+        def anchors(v, step, span):
+            if step <= 0:
+                return [v]
+            while v > 0:
+                v -= step
+            while v < -step:
+                v += step
+            n = max(1, int(span // step) + 3)
+            return [v + i * step for i in range(n)]
+
+        axs = anchors(x, cx if tile_x else 0, vw)
+        ays = anchors(y, cy if tile_y else 0, vh)
+        for ax in axs:
+            for ay in ays:
+                _paste_clip(canvas, im, ax - ox, ay - oy)
+
+
 # ---------------------------------------------------------------- 主流程
 
 
@@ -188,6 +421,7 @@ class RenderOpts:
     show_footholds: bool = False
     fill_base: bool = False      # 预览专用：底天幕强制双向平铺（小尺寸天空砖时用）
     no_bg: bool = False          # 不画背景（back 层全跳过，画布留透明）
+    modern_bg: bool = False      # 现代服全景补缝开关；怀旧服继续用原始 back 语义
     pad: int = 40
 
 
@@ -261,6 +495,8 @@ def render_map(map_json: dict, img_dirs: list[str], opts: RenderOpts | None = No
     # --- 背景（front=0）：预览时提供世界坐标可视化 ---
     base_backs = [] if opts.no_bg else [b for b in map_json.get("back", [])
                                         if int(b.get("front", 0)) == 0]
+    if opts.modern_bg:
+        base_backs.sort(key=lambda b: int(b.get("slot", 0)))
     if base_backs:
         # 底天幕在游戏里只铺一部分屏幕，其余是引擎清屏色。
         # 预览时用「把底图按行平均后纵向拉伸」的渐变铺满，既不出黑边也不假。
@@ -272,35 +508,52 @@ def render_map(map_json: dict, img_dirs: list[str], opts: RenderOpts | None = No
         tex = store.get(b.get("img", ""))
         if tex is None:
             continue
+        ty = int(b.get("type", 0))
+        if ty < 0 or ty > 7:
+            ty = 0
+        flipped = opts.modern_bg and int(b.get("f", 0)) == 1
+        im = tex.transpose(Image.FLIP_LEFT_RIGHT) if flipped else tex
+        w0, h0 = im.size
+        if opts.modern_bg:
+            ox = float(b.get("ox", 0))
+            oy = float(b.get("oy", 0))
+            if flipped:
+                ox = w0 - ox
+            tile_x_set = MODERN_BACK_TILE_X
+            tile_y_set = MODERN_BACK_TILE_Y
+        else:
+            ox = 0.0
+            oy = 0.0
+            tile_x_set = BACK_TILE_X
+            tile_y_set = BACK_TILE_Y
         # 背景是屏幕空间：把「屏幕中心」当作画布中心，x/y 是相对屏幕中心的偏移
-        t = int(b.get("type", 0))
         bx = float(b.get("x", 0)) * opts.parallax + W / 2
         by = float(b.get("y", 0)) * opts.parallax + H / 2
-        tw = int(b.get("cx", 0)) or tex.width
-        th = int(b.get("cy", 0)) or tex.height
-        wd = max(1, int(round(tex.width * s)))
-        ht = max(1, int(round(tex.height * s)))
-        if t == 0:
-            x0 = int(round(bx - wd / 2))
-            y0 = int(round(by - ht / 2))
-            _blit(canvas, tex, x0, y0, x0 + wd, y0 + ht)
+        tw = int(b.get("cx", 0)) or w0
+        th = int(b.get("cy", 0)) or h0
+        wd = max(1, int(round(w0 * s)))
+        ht = max(1, int(round(h0 * s)))
+        ox_s, oy_s = ox * s, oy * s
+        if ty == 0:
+            x0 = int(round(bx - ox_s))
+            y0 = int(round(by - oy_s))
+            _blit(canvas, im, x0, y0, x0 + wd, y0 + ht)
             continue
-        tiled_x = t in BACK_TILE_X
-        tiled_y = t in BACK_TILE_Y
+        tiled_x = ty in tile_x_set
+        tiled_y = ty in tile_y_set
         # 不平铺的方向只能画一份。以前这里填 W/H 当"步长"，等于每屏重复一次，
         # 结果 77×440 的浅色层被复制到屏幕顶部，露出大片白色横带。
         # 步长必须跟着缩放走（以前用未缩放的 cx/cy，缩略图上就出现整条空带）。
         sx = tw * s if tiled_x else 0
         sy = th * s if tiled_y else 0
-        import math as _m
         if tiled_x:
-            i0 = int(_m.floor(-bx / max(1e-6, sx))) - 1
-            i1 = int(_m.ceil((W - bx) / max(1e-6, sx))) + 1
+            i0 = int(math.floor(-bx / max(1e-6, sx))) - 1
+            i1 = int(math.ceil((W - bx) / max(1e-6, sx))) + 1
         else:
             i0 = i1 = 0
         if tiled_y:
-            j0 = int(_m.floor(-by / max(1e-6, sy))) - 1
-            j1 = int(_m.ceil((H - by) / max(1e-6, sy))) + 1
+            j0 = int(math.floor(-by / max(1e-6, sy))) - 1
+            j1 = int(math.ceil((H - by) / max(1e-6, sy))) + 1
         else:
             j0 = j1 = 0
         for j in range(j0, j1 + 1):
@@ -309,9 +562,9 @@ def render_map(map_json: dict, img_dirs: list[str], opts: RenderOpts | None = No
                 # 步长 cx 比图宽就留空隙（露出下面的层），比图窄就重叠（后画盖前画）。
                 # 以前这里把图拉伸到步长补缝 —— 500 宽的云被拉成 2000 宽，
                 # 预览图上的米黄色横带 / 天空断裂就是它。
-                x0 = int(round(bx + i * sx))
-                y0 = int(round(by + j * sy))
-                _blit(canvas, tex, x0, y0, x0 + wd, y0 + ht)
+                x0 = int(round(bx + i * sx - ox_s))
+                y0 = int(round(by + j * sy - oy_s))
+                _blit(canvas, im, x0, y0, x0 + wd, y0 + ht)
 
     # --- 8 层 ---
     # 同层绘制顺序照客户端 TilesObjs::draw（Stage.cpp 逐层 0..7 调用）：
@@ -339,17 +592,28 @@ def render_map(map_json: dict, img_dirs: list[str], opts: RenderOpts | None = No
                       int(e.get("a", 255)))
 
     # --- 前景背景（front=1）---
-    for b in ([] if opts.no_bg else map_json.get("back", [])):
-        if int(b.get("front", 0)) != 1:
-            continue
+    front_backs = [] if opts.no_bg else [b for b in map_json.get("back", [])
+                                         if int(b.get("front", 0)) == 1]
+    if opts.modern_bg:
+        front_backs.sort(key=lambda b: int(b.get("slot", 0)))
+    for b in front_backs:
         tex = store.get(b.get("img", ""))
         if tex is None:
             continue
-        _blit(canvas, tex,
-              int(round((float(b["x"]) - tex.width / 2 - minx) * s)),
-              int(round((float(b["y"]) - tex.height / 2 - miny) * s)),
-              int(round((float(b["x"]) + tex.width / 2 - minx) * s)),
-              int(round((float(b["y"]) + tex.height / 2 - miny) * s)))
+        flipped = opts.modern_bg and int(b.get("f", 0)) == 1
+        im = tex.transpose(Image.FLIP_LEFT_RIGHT) if flipped else tex
+        if opts.modern_bg:
+            ox = float(b.get("ox", 0))
+            oy = float(b.get("oy", 0))
+            if flipped:
+                ox = im.width - ox
+        else:
+            ox, oy = im.width / 2, im.height / 2
+        x0 = int(round((float(b.get("x", 0)) - ox - minx) * s))
+        y0 = int(round((float(b.get("y", 0)) - oy - miny) * s))
+        _blit(canvas, im, x0, y0,
+              x0 + max(1, int(round(im.width * s))),
+              y0 + max(1, int(round(im.height * s))))
 
     if opts.show_footholds:
         from PIL import ImageDraw
@@ -419,6 +683,31 @@ def main_ground_y(map_json: dict) -> int:
         if tot > best:
             best, main_y = tot, y
     return main_y
+
+
+def modern_horizon_y(map_json: dict) -> int:
+    """现代窗口远景对齐用的上层地平线：取覆盖够宽的最上层 foothold。"""
+    minx, miny, bw, bh = map_bounds(map_json)
+    main_y = main_ground_y(map_json)
+    cover: dict[int, list] = {}
+    for f in map_json.get("foothold", []):
+        if abs(f["y1"] - f["y2"]) <= 2:
+            x1, x2 = sorted((f["x1"], f["x2"]))
+            cover.setdefault(int(f["y1"]), []).append((x1, x2))
+    broad = []
+    for y, ivals in cover.items():
+        ivals.sort()
+        total, cur_s, cur_e = 0, ivals[0][0], ivals[0][1]
+        for start, end in ivals[1:]:
+            if start > cur_e:
+                total += cur_e - cur_s
+                cur_s, cur_e = start, end
+            else:
+                cur_e = max(cur_e, end)
+        total += cur_e - cur_s
+        if y <= main_y and total >= bw * 0.30:
+            broad.append(y)
+    return min(broad) if broad else main_y
 
 
 def render_screens(map_json: dict, img_dirs: list[str], view=(1024, 640), n=None,
