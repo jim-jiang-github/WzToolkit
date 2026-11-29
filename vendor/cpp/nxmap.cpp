@@ -21,6 +21,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -206,6 +207,41 @@ static const MapName & map_name_of(const std::string & id) {
     return it == g_map_names.end() ? empty : it->second;
 }
 
+static std::string info_link(nl::node info) {
+    nl::node link = info["link"];
+    if (!link) return std::string();
+    if (link.data_type() == nl::node::type::string) return link.get_string();
+    if (link.data_type() == nl::node::type::integer)
+        return std::to_string(link.get_integer());
+    return std::string();
+}
+
+static std::string normalize_map_id(const std::string & raw) {
+    for (char ch : raw) {
+        if (ch < '0' || ch > '9') return std::string();
+    }
+    if (raw.empty()) return std::string();
+    size_t nz = raw.find_first_not_of('0');
+    std::string trim = (nz == std::string::npos) ? "0" : raw.substr(nz);
+    if (trim.size() > 9) return std::string();
+    return std::string(9 - trim.size(), '0') + trim;
+}
+
+static nl::node find_map_img(const std::string & id) {
+    if (nl::nx::Map) {
+        nl::node img = nl::nx::Map[(id + ".img").c_str()];
+        if (img) return img;
+        for (int shard = 0; shard < 10; ++shard) {
+            std::string shardName = "Map" + std::to_string(shard);
+            img = nl::nx::Map[shardName.c_str()][(id + ".img").c_str()];
+            if (img) return img;
+            img = nl::nx::Map["Map"][shardName.c_str()][(id + ".img").c_str()];
+            if (img) return img;
+        }
+    }
+    return nl::node();
+}
+
 // ---------------------------------------------------------------- life 全库导出
 // 每张图的 life 节点就是官方刷怪表：怪物 id + 出生坐标 + 所站地面 + 重生时间。
 // 反向聚合即可得到「怪物 → 出现地图」对照（boss 的 mobTime > 0 是重生秒数）。
@@ -350,15 +386,34 @@ static int cmd_info_all(const std::string & outpath) {
         std::cerr << "cannot write: " << outpath << "\n";
         return 2;
     }
-    f << "\xEF\xBB\xBF" << "mapid,name,street,lvLimit\n";
-    int maps = 0, with_lv = 0;
+    f << "\xEF\xBB\xBF" << "mapid,name,street,lvLimit,link\n";
+    int maps = 0, with_lv = 0, with_link = 0;
     for_each_map_img([&](nl::node img) {
             std::string id = stem_of(img.name());
             const MapName & nm = map_name_of(id);
+            std::string link = info_link(img["info"]);
+            std::string name = nm.name, street = nm.street;
+            if (!link.empty()) ++with_link;
+            if ((name.empty() || street.empty()) && !link.empty()) {
+                std::set<std::string> seen;
+                seen.insert(id);
+                std::string next = normalize_map_id(link);
+                for (int hops = 0; hops < 8 && !next.empty() &&
+                        seen.find(next) == seen.end(); ++hops) {
+                    seen.insert(next);
+                    nl::node target = find_map_img(next);
+                    if (!target) break;
+                    const MapName & tn = map_name_of(next);
+                    if (name.empty()) name = tn.name;
+                    if (street.empty()) street = tn.street;
+                    if (!name.empty() && !street.empty()) break;
+                    next = normalize_map_id(info_link(target["info"]));
+                }
+            }
             int64_t lv = jget_int(img["info"], "lvLimit");
             if (lv > 0) ++with_lv;
-            f << csv_esc(id) << "," << csv_esc(nm.name) << ","
-              << csv_esc(nm.street) << "," << lv << "\n";
+            f << csv_esc(id) << "," << csv_esc(name) << ","
+              << csv_esc(street) << "," << lv << "," << csv_esc(link) << "\n";
             ++maps;
             if ((maps % 200) == 0) {
                 std::fprintf(stderr, "maps: %d\r", maps);
@@ -366,7 +421,8 @@ static int cmd_info_all(const std::string & outpath) {
             }
     });
     f.close();
-    std::cerr << "\nmaps scanned: " << maps << ", with lvLimit: " << with_lv << "\n";
+    std::cerr << "\nmaps scanned: " << maps << ", with lvLimit: " << with_lv
+              << ", with link: " << with_link << "\n";
     std::cout << "info-all -> " << outpath << "  maps=" << maps << "\n";
     return 0;
 }
@@ -386,7 +442,7 @@ int main(int argc, char ** argv) {
                      "  nxmap life        # 全库刷怪表 CSV（mapid,mapname,type,id,x,y,fh,mobtime）\n"
                      "  nxmap mini-all <outdir>  # 全库小地图索引（<id>.png + index.json）\n"
                      "  nxmap portal-all <out.csv>  # 全库传送门表（mapid,pn,pt,x,y,tm）\n"
-                     "  nxmap info-all <out.csv>   # 全库地图等级限制表（mapid,name,street,lvLimit）\n";
+                     "  nxmap info-all <out.csv>   # 全库地图信息表（mapid,name,street,lvLimit,link）\n";
         return 1;
     }
     const std::string mapid = argv[1];
@@ -417,6 +473,7 @@ int main(int argc, char ** argv) {
     const MapName & mn = map_name_of(mapid);
     meta << "  \"name\": \"" << json_escape(mn.name) << "\",\n";
     meta << "  \"streetName\": \"" << json_escape(mn.street) << "\",\n";
+    meta << "  \"cacheV\": 2,\n";
 
     nl::node info = img["info"];
     meta << "  \"info\": {";
@@ -449,25 +506,23 @@ int main(int argc, char ** argv) {
             if (!b || b.size() == 0) break;
             std::string bs = jget_str(b, "bS");
             int no = static_cast<int>(jget_int(b, "no", 0));
-            std::string key = "Back/" + bs + "/back/" + std::to_string(no);
-            nl::node bmpnode = nl::nx::Map["Back"][img_name(bs).c_str()]["back"][std::to_string(no).c_str()];
-            std::string png = bmpnode ? export_bitmap(bmpnode, key) : "";
-            nl::node originNode = bmpnode;
-            // Animated backgrounds keep frames under "ani"; grab frame 0 for now.
-            if (png.empty() && jget_int(b, "ani", 0) != 0) {
-                nl::node ani = nl::nx::Map["Back"][img_name(bs).c_str()]["ani"][std::to_string(no).c_str()];
-                // 帧号不一定从 0 开始：先试 "0"，不行就取第一个子节点
-                nl::node a0 = ani["0"];
-                if (!a0)
-                    for (nl::node ch : ani) { a0 = ch; break; }
-                if (a0) {
-                    png = export_bitmap(a0, key + "/ani0");
-                    originNode = a0;
-                }
+            const bool animated = jget_int(b, "ani", 0) != 0;
+            std::string key;
+            nl::node bmpnode;
+            if (animated) {
+                key = "Back/" + bs + "/ani/" + std::to_string(no) + "/ani0";
+                nl::node ani = nl::nx::Map["Back"][img_name(bs).c_str()]
+                                     ["ani"][std::to_string(no).c_str()];
+                bmpnode = ani["0"];
+                if (!bmpnode && ani)
+                    for (nl::node ch : ani) { bmpnode = ch; break; }
+            } else {
+                key = "Back/" + bs + "/back/" + std::to_string(no);
+                bmpnode = nl::nx::Map["Back"][img_name(bs).c_str()]
+                                ["back"][std::to_string(no).c_str()];
             }
-            nl::node origin;
-            if (originNode)
-                origin = originNode["origin"];
+            std::string png = bmpnode ? export_bitmap(bmpnode, key) : "";
+            nl::node origin = bmpnode ? bmpnode["origin"] : nl::node();
             int ox = origin ? origin.x() : 0;
             int oy = origin ? origin.y() : 0;
             if (!first) meta << ",";

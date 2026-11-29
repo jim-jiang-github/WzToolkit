@@ -57,7 +57,7 @@ echo.
 echo === 3/4 检查原生工具：bin ===
 set "NEEDTOOLS="
 if not exist "%ROOT%\bin" mkdir "%ROOT%\bin"
-for %%T in (NoLifeWzToNx nxmap nxmob nxscan nxchar) do if not exist "%ROOT%\bin\%%T.exe" (
+for %%T in (NoLifeWzToNx nxmap nxmob nxnpc nxscan nxchar) do if not exist "%ROOT%\bin\%%T.exe" (
     echo    缺 bin\%%T.exe
     set "NEEDTOOLS=1"
 )

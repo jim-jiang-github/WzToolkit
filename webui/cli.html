@@ -460,6 +460,16 @@
            background: #0b0f14; border: 1px solid var(--line);
            box-shadow: 0 0 0 1px #0006 inset; }
   .gvbox.exp-hint { outline: 2px solid #3ba7ff; outline-offset: -2px; }
+  .loadmask { position: absolute; inset: 0; z-index: 60; background: #000d;
+              display: flex; align-items: center; justify-content: center;
+              pointer-events: none; }
+  .loadmask[hidden] { display: none; }
+  .loadbox { width: min(420px, 82%); text-align: center; color: #e7f3ff; }
+  .loadbar { height: 8px; background: #1c2530; border-radius: 999px;
+             overflow: hidden; border: 1px solid #38546c; }
+  .loadbar i { display: block; height: 100%; width: 0%;
+               background: linear-gradient(90deg, #3ba7ff, #3ee0c8); }
+  .loadtxt { margin-top: 7px; font-size: 12px; color: #a9d5ff; }
   .gameview { position: absolute; left: 0; top: 0; width: 1366px; height: 768px;
               overflow: hidden; background: #0b0f14;
               cursor: grab; touch-action: none; }
@@ -503,6 +513,15 @@
           box-shadow: 0 0 3px #0009; pointer-events: auto; cursor: help; }
   .ldot.boss { background: #ffb454; }
   .ldot.big  { background: #ff2d78; }
+  .npcdot { position: absolute; width: 8px; height: 14px; border-radius: 2px;
+            background: #4ade80; border: 1px solid #14532d; transform: translate(-50%, -50%);
+            box-shadow: 0 0 3px #0009; pointer-events: auto; cursor: help; }
+  .portal-mark { position: absolute; width: 90px; height: 256px; pointer-events: auto;
+                 transform: translate(-50%, -100%) translateY(8px); cursor: help;
+                 background: url("/portal-sheet") 0 0 / 800% 100% no-repeat;
+                 animation: portal-frames .88s steps(8, jump-none) infinite; }
+  @keyframes portal-frames { from { background-position: 0% 0; }
+                             to   { background-position: 100% 0; } }
   .ropebox { position: absolute; transform: translateX(-50%); border-radius: 3px;
              pointer-events: auto; cursor: help; box-shadow: 0 0 4px #0006; }
   .ropebox.rope { background: #ff8c3326; border: 1.5px solid #ff8c33cc; }  /* 绳子：橙框 */
@@ -511,6 +530,8 @@
   .fhsvg line { stroke: #22d3ee; stroke-opacity: 0.9; }                    /* 地面：青色线 */
   .mspr { position: absolute; pointer-events: none; image-rendering: pixelated;
           filter: drop-shadow(0 1px 1px #0006); }
+  .nspr { position: absolute; pointer-events: none; image-rendering: pixelated;
+          filter: drop-shadow(0 1px 2px #0008); }
   .dspr { position: absolute; pointer-events: none; image-rendering: pixelated;
           filter: drop-shadow(0 1px 2px #0007); transform: translateY(-100%); } /* 掉落物：底边贴地 */
   /* 地图放大查看器 */
@@ -685,7 +706,7 @@
         <div style="position:relative;display:flex;gap:6px;margin-bottom:8px">
           <input type="text" id="q" placeholder="搜索 id 或名字 …" style="flex:1;min-width:0" />
           <button id="imgsearch-btn" title="粘贴截图找地图：截一张游戏里的小地图（或整窗截图），Ctrl+V 粘贴进来直接搜">🖼 找图</button>
-          <button class="mini" id="do-pathdata-all" title="后台逐张导出当前数据源下所有地图的寻路数据包：小地图 canvas + 拼接整图 + 地形/绳梯/传送门/NPC 标注 → .exports/pathdata/mod|cls/&lt;id&gt;/。不用选地图，点这里直接全量导出">🧭 导出全部寻路数据</button>
+          <button class="mini" id="do-pathdata-all" title="后台逐张导出当前数据源下所有地图的寻路数据包：带客户端标记的大地图 + 带标记小地图 + annotations.json → .exports/pathdata/mod|cls/&lt;id&gt;/。不用选地图，点这里直接全量导出">🧭 导出全部寻路数据</button>
           <div class="optpop imgpop" id="img-pop" hidden></div>
         </div>
         <div id="export-all-out" class="row" style="margin:2px 0 6px"></div>
@@ -1161,14 +1182,16 @@ let mapSel = null;
 let MAPFILT = "all";   // all | mob | empty
 /* 显示设置：持久化到 localStorage，换图/重开页面都保留（不再每次换图强制重置）。
    默认值 = 用户 2026-11-15 定：只勾 显示怪物/显示绳索/显示梯子/传送门/NPC，
-   刷怪点/地面/不显示背景默认不勾。 */
+   刷怪点/地面默认不勾；「显示背景」默认勾。 */
 const OPTS = Object.assign({
   dots: false,  // 显示刷怪点
   mobs: true,   // 显示怪物（页面 = 纯前端叠加层；导出图按此开关合成）
   drops: true,  // 显示掉落（页面叠加层；导出窗口同样按此开关合成）——用户 2026-11-16 定默认勾
   players: true, // 显示玩家（随机外观随机名 1~5 个，页面叠加层；导出窗口同样合成）
+  npcs: false,  // 叠加显示：NPC 位置（绿点，与客户端小地图 NPC 标记同源）
+  portals: true, // 叠加显示：大地图传送门（动画标记，只画 pt=2 的可见传送口）
   fh: false,    // 显示地面
-  nobg: false,  // 不显示背景（切换时原地换图，不闪黑）
+  nobg: false,  // 内部反向标记：false = 显示背景（默认勾）
   rope: true,   // 显示绳索
   lad: true,    // 显示梯子
   mmp: true,    // 小地图 HUD：传送门
@@ -1349,7 +1372,17 @@ function updateBacks() {
       ay = mobV.has(ty) ? b.y + (b.ry / 16) * 60 * t + VPH / 2
                         : b.y + (b.ry / 100) * fy + VPH / 2;
     }
-    if (L.el.tagName === "DIV") {
+    if (L.canvas) {
+      const ctx = L.canvas.getContext("2d");
+      ctx.clearRect(0, 0, VPW, VPH);
+      ctx.globalAlpha = L.alpha;
+      const stepX = L.tileX ? L.cw : 0, stepY = L.tileY ? L.ch : 0;
+      for (const tileAx of bkAnchors(ax, stepX, VPW)) {
+        for (const tileAy of bkAnchors(ay, stepY, VPH)) {
+          ctx.drawImage(L.image, Math.round(tileAx - L.ox), Math.round(tileAy - L.oy));
+        }
+      }
+    } else if (L.el.tagName === "DIV") {
       const mod = (v, m) => ((v % m) + m) % m;
       let px, py;
       if (modern) {
@@ -1374,6 +1407,16 @@ function updateBacks() {
       }
     }
   }
+}
+
+function bkAnchors(v, step, span) {
+  if (step <= 0) return [v];
+  while (v > 0) v -= step;
+  while (v < -step) v += step;
+  const count = Math.max(1, Math.floor(span / step) + 3);
+  const out = [];
+  for (let i = 0; i < count; i++) out.push(v + i * step);
+  return out;
 }
 
 function bkLoop() {
@@ -1416,7 +1459,17 @@ function buildBacks(d) {
     const tileY = (isModern ? MODERN_BK_TILE_Y : BK_TILE_Y).has(b.type | 0);
     const L = { b, w: 0, h: 0, cw: 0, ch: 0, tileX, tileY,
                 modern: isModern, ox: 0, oy: 0, ready: false };
-    if (tileX || tileY) {
+    if (isModern && (tileX || tileY)) {
+      const canvas = document.createElement("canvas");
+      canvas.width = VPW;
+      canvas.height = VPH;
+      canvas.style.position = "absolute";
+      canvas.style.left = "0";
+      canvas.style.top = "0";
+      box.appendChild(canvas);
+      L.el = canvas;
+      L.canvas = canvas;
+    } else if (tileX || tileY) {
       const el = document.createElement("div");
       el.style.backgroundImage = `url(${b.url})`;
       el.style.backgroundRepeat = `${tileX ? "repeat" : "no-repeat"} ${tileY ? "repeat" : "no-repeat"}`;
@@ -1453,6 +1506,8 @@ function buildBacks(d) {
         mctx.drawImage(im, 0, 0);
         srcIm = mirror;
       }
+      L.alpha = (b.a == null ? 255 : b.a) / 255;
+      L.image = srcIm;
       if (L.el.tagName === "DIV") {
         const c = document.createElement("canvas");
         c.width = Math.max(1, L.cw); c.height = Math.max(1, L.ch);
@@ -1477,7 +1532,7 @@ function buildBacks(d) {
   updateBacks();
 }
 
-/* 「不显示背景」= 纯显隐开关（底图本来就是无背景版，不需要换图）；
+/* 「显示背景」= 纯显隐开关（底图本来就是无背景版，不需要换图）；
    放大查看的整图链接也跟着换：显示背景 → 烤好背景版，不显示 → 透明版 */
 function syncBkVisible() {
   const on = !OPTS.nobg;
@@ -1786,6 +1841,7 @@ async function scan() {
       if (!cn.string_nx) missing.push("String.nx");
       if (!cn.map_nx) missing.push("Map.nx");
       if (!cn.mob_nx) missing.push("Mob.nx");
+      if (!cn.npc_nx) missing.push("Npc.nx");
       if (!cn.char_nx) missing.push("Character.nx");
       if (!cn.skill_nx) missing.push("Skill.nx");
       CN_MISSING = missing;
@@ -1843,6 +1899,9 @@ async function scan() {
             <td></td></tr>
         <tr><td>Mob.nx（怪物素材，${cn.mob_nx ? cn.mob_nx_gb + " GB" : "约 30 GB"}）</td>
             <td>${cn.mob_nx ? '<span class="ok">已转换</span>' : '<span class="miss">未转换</span>'}</td>
+            <td></td></tr>
+        <tr><td>Npc.nx（NPC 立绘素材，${cn.npc_nx ? cn.npc_nx_gb + " GB" : "约 6.5 GB"}）</td>
+            <td>${cn.npc_nx ? '<span class="ok">已转换</span>' : '<span class="miss">未转换</span>'}</td>
             <td></td></tr>
         <tr><td>Character.nx（人物素材，${cn.char_nx ? cn.char_nx_gb + " GB" : "约 3 GB"}）</td>
             <td>${cn.char_nx ? '<span class="ok">已转换</span>' : '<span class="miss">未转换</span>'}</td>
@@ -3550,6 +3609,39 @@ async function mobIcon(kindId) {
   return MOBICON[kindId];
 }
 
+let NPCICON = {};
+let LOADPROG = { total: 0, done: 0 };
+
+function showLoad(label, total = LOADPROG.total) {
+  LOADPROG = { total, done: 0 };
+  const mask = $("#loadmask");
+  if (!mask) return;
+  mask.hidden = false;
+  $("#loadtxt").textContent = label;
+  $("#loadbar-fill").style.width = "0%";
+}
+
+function stepLoad(label = "加载 NPC 立绘") {
+  LOADPROG.done++;
+  const pct = LOADPROG.total ? Math.round(LOADPROG.done * 100 / LOADPROG.total) : 100;
+  $("#loadtxt").textContent = `${label} ${LOADPROG.done}/${LOADPROG.total}`;
+  $("#loadbar-fill").style.width = `${pct}%`;
+}
+
+function hideLoad() {
+  const mask = $("#loadmask");
+  if (mask) mask.hidden = true;
+}
+
+async function npcIcon(kindId, cls = false) {
+  const key = `${kindId}:${cls ? 1 : 0}`;
+  if (!(key in NPCICON)) {
+    try { NPCICON[key] = await api(`/api/npc/icon/${kindId}?cls=${cls ? 1 : 0}`); }
+    catch (e) { NPCICON[key] = null; }
+  }
+  return NPCICON[key];
+}
+
 /* 掉落表（正向：mobid → [{i,n,c}]，含金币贴图档位）：来自服务端掉落数据 +
    怀旧服中文名，图标库建好后才有内容；失败保持 null 下次渲染再拉 */
 let DROPTBL = null;
@@ -3574,7 +3666,7 @@ async function playersData() {
 
 async function lifeOverlayHTML() {
   // 详情图和放大查看器共用的叠加层（圆点 + 随机怪物立绘 + 掉落物），百分比定位，任意缩放都对准
-  if (!mapData || !mapData.life_points) return "";
+  if (!mapData) return "";
   // #mapsel 是 display:inline-block，尺寸完全由 <img> 撑开。服务刚启动 /
   // 远程串流下预览大图晚到时它是 0×0，此刻把百分比定位的标记画进 0 尺寸
   // 容器，图到了布局一变就会看着「错位、乱乱的」。等 img.onload 里重调
@@ -3585,17 +3677,19 @@ async function lifeOverlayHTML() {
   const sprites = $("#mob-toggle") && $("#mob-toggle").checked;
   const dropOn = $("#drop-toggle") && $("#drop-toggle").checked;
   const plrOn = $("#player-toggle") && $("#player-toggle").checked;
+  const npcOn = ($("#npc-toggle") ? $("#npc-toggle").checked : !!OPTS.npcs);
+  const portalOn = ($("#portal-toggle") ? $("#portal-toggle").checked : !!OPTS.portals);
   const ropeOn = $("#rope-rope") && $("#rope-rope").checked;
   const ladOn = $("#rope-lad") && $("#rope-lad").checked;
   const fhOn = $("#fh-toggle") && $("#fh-toggle").checked;
-  if (!on && !sprites && !dropOn && !plrOn && !ropeOn && !ladOn && !fhOn) return "";
+  if (!on && !sprites && !dropOn && !plrOn && !npcOn && !portalOn && !ropeOn && !ladOn && !fhOn) return "";
   const ov = mapData.overlay;
   const kinds = (mapData.life_kinds || []).filter((k) => k && k.id);
   // 区域裁剪后 overlay 只覆盖窗口：范围外的点不画
   const wx1 = ov.minx + ov.w / ov.s, wy1 = ov.miny + ov.h / ov.s;
   const inView = (p) => p.x >= ov.minx - 40 && p.x <= wx1 + 40 &&
                          p.y >= ov.miny - 60 && p.y <= wy1 + 20;
-  const pts = mapData.life_points.filter(inView);
+  const pts = (mapData.life_points || []).filter(inView);
   const pct = (p) => ({
     l: (p.x - ov.minx) * ov.s / ov.w * 100,
     t: (p.y - ov.miny) * ov.s / ov.h * 100,
@@ -3651,6 +3745,34 @@ async function lifeOverlayHTML() {
       const { l, t } = pct(p);
       const cls = p.tier === "big" ? " big" : p.tier === "boss" ? " boss" : "";
       return `<span class="ldot${cls}" style="left:${l}%;top:${t}%" title="${p.name || "怪物"} ${p.id}"></span>`;
+    }).join("");
+  }
+  if (npcOn) {
+    const npcs = (mapData.npc_points || []).filter(inView);
+    const npcIcons = {};
+    if (npcs.length) showLoad("加载 NPC 立绘", npcs.length);
+    for (const n of npcs) {
+      npcIcons[n.id] = await npcIcon(n.id, !!mapRef.cls);
+      stepLoad();
+    }
+    hideLoad();
+    html += npcs.map((n) => {
+      const { l, t } = pct(n);
+      const ic = npcIcons[n.id];
+      if (!ic) return `<span class="npcdot" style="left:${l}%;top:${t}%" title="NPC ${n.id}"></span>`;
+      const wPct = ic.w * ov.s / ov.w * 100;
+      const oxPct = ic.ox * ov.s / ov.w * 100;
+      const oyPct = ic.oy * ov.s / ov.h * 100;
+      return `<img class="nspr" src="${ic.url}" style="left:${l - oxPct}%;top:${t - oyPct}%;width:${wPct}%"
+               title="NPC ${n.id}">`;
+    }).join("");
+  }
+  if (portalOn) {
+    const portals = (mapData.portal_points || []).filter(inView);
+    html += portals.map((p) => {
+      const { l, t } = pct(p);
+      const target = p.tm && p.tm !== "999999999" ? ` → ${p.tn || p.tm}` : "";
+      return `<span class="portal-mark" style="left:${l}%;top:${t}%" title="传送门 ${p.pn}${target} (${p.x},${p.y})"></span>`;
     }).join("");
   }
   if (sprites && kinds.length && !mapData.mobs) {
@@ -3817,12 +3939,14 @@ async function lifeOverlayHTML() {
 
 async function renderLifeDots() {
   const gen = ++OVERLAY_GEN;
+  showLoad("渲染中");
   const html = await lifeOverlayHTML();   // 内部有 3 个 await（怪图标 / 玩家 / 掉落表）
   if (gen !== OVERLAY_GEN) return;        // 期间又换图或重画了：丢掉这份过期结果
   const box = $("#lifedots");
   if (box) box.innerHTML = html;
   const mz = $("#mz-dots");
   if (mz) mz.innerHTML = html;
+  hideLoad();
 }
 
 /* 地图放大查看器：点预览图打开，圆点/怪物叠加层按百分比定位，任意缩放都对准 */
@@ -3911,7 +4035,7 @@ let MMDATA = null;      // 当前小地图 payload（玩家点换算参数）
    m_ContentTransform / m_MaskTransform / m_ScrollTarget / scrollRect 证实
    是「镜头跟着人物滚」，不是把 canvas 底部对齐钉死（经典 v208 才是整张 1:1，
    UIMiniMap.cpp:324 还留着 TODO: Toggle scrolling map）。
-   公式：人物在完整 canvas 上的 y = (世界 y + centerY) / 2^mag * sy，
+   公式：人物在小地图 PNG 上的 y = (世界 y + centerY) / 2^mag * sy - bbox_y，
         镜头偏移 cropY = clamp(py - view_h/2, 0, ch - view_h)。
    人物往上走 → py 变小 → cropY 变小 → 内容层少下移 → 露出更上面的地形。
    地形 + 所有标记 + 玩家点同挂 #mm-pan，整层一起 translateY(-cropY)。 */
@@ -3931,8 +4055,8 @@ function updateMmUser() {
   const wy = ov.miny + VIEWPOS.y + VPH / 2;
   const cx = +mm.center_x || 0, cy = +mm.center_y || 0;
   const s = +mm.scale || 1;
-  const px = (wx + cx) / s * (+mm.sx || 1);   // 完整 canvas 坐标（未扣镜头）
-  const py = (wy + cy) / s * (+mm.sy || 1);
+  const px = (wx + cx) / s * (+mm.sx || 1) - (+mm.bbox_x || 0);  // _minimap_xy 同款
+  const py = (wy + cy) / s * (+mm.sy || 1) - (+mm.bbox_y || 0);
   const cropY = Math.max(0, Math.min(py - vh / 2, scrollMax));
   pan.style.transform = `translateY(${(-cropY).toFixed(1)}px)`;
   if (!el) return;
@@ -3952,12 +4076,13 @@ function mmHudHTML(d) {
   const g = mmFrame(mm, street, name);
   // 经典版标记：portal(pt=2 才画，8×8 蓝圈)/npc(4×7 绿点)，素材 = 客户端 bundle 的
   // MapHelper.img/minimap 同名精灵（cls/marks/）。客户端画法 draw(pos-(宽/2,0))：
-  // 横向居中、顶边对准 → CSS translateX(-50%)。经典版不画怪物标记。
+  // 横向居中、顶边对准 → CSS translateX(-50%)。坐标与寻路导出共用后端
+  // _minimap_xy；bundle 小地图标记单独按 marker_top_offset_px 上提顶边。
   const marks = mm.portals.map((p) =>
-    `<img class="mmd portal" data-t="p" src="${MMCLS}marks/portal.png" style="left:${p.x}px;top:${p.y}px"
+    `<img class="mmd portal" data-t="p" src="${MMCLS}marks/portal.png" style="left:${p.x}px;top:${p.y + (mm.marker_top_offset_px || 0)}px"
        data-tm="${p.tm}" title="传送门 → ${p.tmn || p.tm || "?"}（点击进入）" alt="">`).join("")
     + mm.npcs.map((n) =>
-    `<img class="mmd npc" data-t="n" src="${MMCLS}marks/npc.png" style="left:${n.x}px;top:${n.y}px"
+    `<img class="mmd npc" data-t="n" src="${MMCLS}marks/npc.png" style="left:${n.x}px;top:${n.y + (mm.marker_top_offset_px || 0)}px"
        title="NPC ${n.id}" alt="">`).join("")
     // 玩家点 = 客户端 UIMiniMap.prefab 的 Canvas/LayerMyUser；位置由
     // updateMmUser() 按当前 1366×768 视窗中心实时算（拖动画布即跟着走）。
@@ -4081,8 +4206,8 @@ async function _mapLoad(id, preview, cls) {
       <div class="mt-b">
         ${nKinds ? `<button class="mini" id="dex-btn" title="这只地图出现的怪物，带立绘的图鉴">👾 怪物图鉴（${nKinds} 种）</button>` : ""}
         <button class="mini" id="opt-btn" title="显示叠加层与导出选项">⚙ 显示设置</button>
-        <button class="mini" id="do-pathdata" title="导出寻路数据包：小地图 canvas + 拼接好的整张大图 + 地形(foothold)/绳子/梯子/传送门标注 → .exports/pathdata/mod|cls/&lt;id&gt;/；annotations.json 里每类标注同时给世界坐标 / 整图像素 / 小地图像素三套坐标与换算公式，给游戏内识别地形与绳子后自动寻路用">🧭 导出寻路数据</button>
-        <button class="primary mini" id="do-export" title="导出 WebUI 里游戏窗口当前显示的那块画面（1366×768，拖动画布到哪就导哪）→ .exports/maps/&lt;id&gt;/window.png；是否带怪物由「显示怪物」开关决定，不显示背景同样生效">导出窗口</button>
+        <button class="mini" id="do-pathdata" title="导出寻路数据包：带客户端同款传送门/NPC 标记的大地图 + 带标记小地图 + annotations.json → .exports/pathdata/mod|cls/&lt;id&gt;/；不再输出无标记底图与带背景整图。annotations.json 里每类标注同时给世界坐标 / 整图像素 / 小地图像素三套坐标与换算公式，给游戏内识别地形与绳子后自动寻路用">🧭 导出寻路数据</button>
+        <button class="primary mini" id="do-export" title="导出 WebUI 里游戏窗口当前显示的那块画面（1366×768，拖动画布到哪就导哪）→ .exports/maps/&lt;id&gt;/window.png；是否带怪物由「显示怪物」开关决定，显示背景开关同样生效">导出窗口</button>
       </div>
       <div class="optpop" id="opt-pop" hidden>
         <div class="optgrp">叠加显示（只影响画面标注，不影响导出图）</div>
@@ -4090,8 +4215,10 @@ async function _mapLoad(id, preview, cls) {
         <label title="把怪物按巡逻区间随机摆进画面（纯页面叠加层，与导出合成同款规则；开关即时生效不重渲染）。导出图是否带怪物同样由这个开关决定"><input type="checkbox" id="mob-toggle" ${OPTS.mobs ? "checked" : ""} /> 显示怪物</label>
         <label title="在地上随机撒一层本图怪会掉的东西：金币（按金额选 4 档贴图）+ 掉落表里的道具（chance 加权）；掉落点跟刷怪巡逻区间、foothold 贴地。纯页面叠加层，开关即时生效；导出窗口是否带掉落同样由这个开关决定（掉落表来自服务端数据，道具图标取自掉落图鉴库）"><input type="checkbox" id="drop-toggle" ${OPTS.drops ? "checked" : ""} /> 显示掉落</label>` : ""}
         <label title="把 1~5 个随机玩家站到地面上：随机名字/肤色/脸型/发型/装备/装饰（渲染自 Character.nx 真实素材），随机 foothold 落地、50% 随机朝向，每次重画都换一批站位。纯页面叠加层；导出窗口是否带玩家同样由这个开关决定"><input type="checkbox" id="player-toggle" ${OPTS.players ? "checked" : ""} /> 显示玩家</label>
+        ${(d.npc_points || []).length ? `<label title="NPC 站立帧叠加（没有素材时保留绿色位置点）"><input type="checkbox" id="npc-toggle" ${OPTS.npcs ? "checked" : ""} /> 显示 NPC（${d.npc_points.length}）</label>` : ""}
+        ${(d.portal_points || []).length ? `<label title="大地图传送门动画标记；只画 pt=2 的游戏内可见传送口"><input type="checkbox" id="portal-toggle" ${OPTS.portals ? "checked" : ""} /> 显示传送门（${d.portal_points.length}）</label>` : ""}
         ${d.footholds ? `<label title="青色线=每一段可站立的地面（foothold，含斜坡）；看人物能走哪、哪里会掉下去、怎么跳到下个平台"><input type="checkbox" id="fh-toggle" ${OPTS.fh ? "checked" : ""} /> 显示地面（${d.footholds}）</label>` : ""}
-        <label title="不画背景（天幕/云/山等 back 层全跳过），只留地形/建筑/物件，PNG 背景透明 —— 方便看清地图结构或叠加到别的底图上；切换时原地换图，画面不闪黑"><input type="checkbox" id="nobg-toggle" ${OPTS.nobg ? "checked" : ""} /> 不显示背景</label>
+        <label title="显示天幕/云/山等 back 层；取消后只留地形/建筑/物件，PNG 背景透明 —— 方便看清地图结构或叠加到别的底图上；切换时原地换图，画面不闪黑"><input type="checkbox" id="bg-toggle" ${!OPTS.nobg ? "checked" : ""} /> 显示背景</label>
         ${nRope ? `<label title="半透明橙框=绳子攀爬区；数据来自 map.json 的 ladderRope（l=0）"><input type="checkbox" id="rope-rope" ${OPTS.rope ? "checked" : ""} /> 显示绳索（${nRope}）</label>` : ""}
         ${nLad ? `<label title="半透明绿框=梯子攀爬区；数据来自 map.json 的 ladderRope（l=1）"><input type="checkbox" id="rope-lad" ${OPTS.lad ? "checked" : ""} /> 显示梯子（${nLad}）</label>` : ""}
         ${d.minimap ? `<div class="optgrp">小地图 HUD 标记</div>
@@ -4115,6 +4242,12 @@ async function _mapLoad(id, preview, cls) {
           <div class="bk-layer" id="bk-front"></div>
           <div id="vpframe"><span class="vp-tag">游戏窗口 1366×768 · 拖动画布</span>
             ${d.minimap ? mmHudHTML(d) : ""}
+          </div>
+          <div class="loadmask" id="loadmask" hidden>
+            <div class="loadbox">
+              <div class="loadbar"><i id="loadbar-fill"></i></div>
+              <div class="loadtxt" id="loadtxt">渲染中…</div>
+            </div>
           </div>
         </div>
       </div>
@@ -4188,14 +4321,18 @@ async function _mapLoad(id, preview, cls) {
       // 导出窗口时由服务端合成进图（preview_players）
       OPTS.players = ptg.checked; saveOpts(); renderLifeDots();
     };
+    const nct = $("#npc-toggle");
+    if (nct) nct.onchange = () => { OPTS.npcs = nct.checked; saveOpts(); renderLifeDots(); };
+    const ptoggle = $("#portal-toggle");
+    if (ptoggle) ptoggle.onchange = () => { OPTS.portals = ptoggle.checked; saveOpts(); renderLifeDots(); };
     const rr = $("#rope-rope");
     if (rr) rr.onchange = () => { OPTS.rope = rr.checked; saveOpts(); renderLifeDots(); };
     const rl = $("#rope-lad");
     if (rl) rl.onchange = () => { OPTS.lad = rl.checked; saveOpts(); renderLifeDots(); };
     const fh = $("#fh-toggle");
     if (fh) fh.onchange = () => { OPTS.fh = fh.checked; saveOpts(); renderLifeDots(); };
-    const nb2 = $("#nobg-toggle");
-    if (nb2) nb2.onchange = () => { OPTS.nobg = nb2.checked; saveOpts(); syncBkVisible(); };
+    const bg = $("#bg-toggle");
+    if (bg) bg.onchange = () => { OPTS.nobg = !bg.checked; saveOpts(); syncBkVisible(); };
     const ds = $("#density");
     if (ds) {
       ds.oninput = () => $("#density-val").textContent = ds.value;
@@ -4266,10 +4403,10 @@ async function exportPathData() {
       + `<span class="muted">文件：${(d.files || []).join(" · ")}</span>`;
     const links = [];
     if (d.json_url) links.push(`<a href="${d.json_url}${v}" target="_blank">📄 annotations.json</a>`);
-    if (d.url) links.push(`<a href="${d.url}${v}" target="_blank">🗺 整图无背景版</a>`);
-    if (d.minimap_url) links.push(`<a href="${d.minimap_url}${v}" target="_blank">🧭 小地图 canvas</a>`);
+    if (d.url) links.push(`<a href="${d.url}${v}" target="_blank">🗺 大地图（含 NPC 立绘 / 传送门）</a>`);
+    if (d.minimap_url) links.push(`<a href="${d.minimap_url}${v}" target="_blank">🧭 小地图（带标记）</a>`);
     if (links.length) html += `<div class="row" style="margin-top:6px">${links.join(" · ")}</div>`;
-    if (d.url) html += `<img class="expthumb" src="${d.url}${v}" alt="整图无背景版">`;
+    if (d.url) html += `<img class="expthumb" src="${d.url}${v}" alt="大地图（含 NPC 立绘 / 传送门）">`;
     out.innerHTML = html;
   } catch (e) { out.innerHTML = `<span class="miss">导出失败：${e.message}</span>`; }
 }

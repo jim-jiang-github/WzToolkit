@@ -25,7 +25,7 @@ wztool map-minimap 101040000        渲染游戏内小地图（miniMap canvas + 
 ## 首次使用
 
 ```powershell
-# 1) 直接用：五个原生工具（NoLifeWzToNx / nxmap / nxmob / nxscan / nxchar）和
+# 1) 直接用：六个原生工具（NoLifeWzToNx / nxmap / nxmob / nxnpc / nxscan / nxchar）和
 #    打包好的 bin\wztool.exe 都随仓库提供，不用编译任何东西，双击 bin\wztool.exe 即可。
 
 # 2) 只有改了 src/wztool.py / webui / vendor 之后，才需要重新打包 wztool.exe：
@@ -73,6 +73,7 @@ CLI 与 Web 共用同一套导出逻辑；所有子命令支持 `--json`，
 - **工作区约定**：所有原生工具按「当前目录 + 裸文件名」找 `Map.nx` / `Mob.nx`，
   所以转换和导出都以你选的目录为工作目录；`.nx` 永远生成在 `.wz` 旁边。
 - **常见顺序**：`Map.wz` 必需；想把怪物画进画面/图鉴，再转 `Mob.wz`；
+  想在大地图上显示 NPC 立绘，再转 `Npc.wz`；
   想要怪物、地图名字显示出来，顺带转 `String.wz`（nxmob / 页面都会用它）。
 - **缓存**：预览产物放 `.cache\`（可随时清：`wztool clear-cache` 或
   接口 `POST /api/export/clear-cache`），正式导出放 `.exports\`。
@@ -129,6 +130,13 @@ CLI 与 Web 共用同一套导出逻辑；所有子命令支持 `--json`，
   很常见），预览时自动渲染目标图并标注「画面同 xxx」。
 - 地图详情可勾选**显示刷怪点**：在预览图上标出每个出生点
   （红=普通怪 / 橙=BOSS / 品红=大BOSS，悬停看怪名）。
+- 叠加显示的「**显示传送门**」用客户端原始素材 `Map/Obj/insideRI/inside0/portal/0/0..7`
+  这 8 帧竖光门动画（不是 CSS 画的）：按注册表 `px` 轴心对齐，
+  90×256 原生尺寸显示，并按 `py` 轴心（距底边约 8px）把整张图下移 8px，
+  使光门底缘贴住地面；
+  CSS `steps(8, jump-none)` 循环播放。精灵图在怀旧服转换时由
+  `_build_portal_sheet()` 从游戏资源包重生成到 `.cache/portal/portal-sheet.png`；
+  `webui/assets/portal/portal-sheet.png` 是同一份的随附备份，全新环境未跑转换也能显示。
 - **游戏内小地图**：客户端 `UIMiniMap` 用的就是 WZ 里每张图自带的
   `miniMap/canvas`（预烘焙缩略图）+ `centerX/centerY/mag` 做坐标换算
   （`画布像素 = (世界坐标 + 中心偏移) / 2^mag`）。本工具照搬同一套算法：
@@ -147,6 +155,10 @@ CLI 与 Web 共用同一套导出逻辑；所有子命令支持 `--json`，
     窗口尺寸 = `update_canvas()` 算的 `max(178, canvas宽+20)`，canvas 画在
     `(max(10, 窗宽/2 - canvas宽/2), 20)`。页面里同样可拖动（等价改 PosMINIMAP）、
     双击归位。
+- 「**导出寻路数据**」只输出 `annotations.json`、`fullmap.png`、
+  `minimap.png` 三个文件；大图合成真实 NPC 立绘与游戏传送门素材，不再打 NPC 绿点，
+  小地图保留客户端同款传送门 / NPC 标记，
+  不再额外生成 `fullmap_nobg.png` / `fullmap_bare.png` / `minimap_canvas.png`。
 - **截图找地图**：地图列表的「🖼 找图」按钮 → 弹窗里 Ctrl+V 粘贴游戏截图
   （截小地图或整窗都行）、也可拖入图片文件 → 与全库地图的 `miniMap/canvas`
   做 OpenCV 双向模板匹配（自动试缩放，模板过小按面积惩罚压假阳性），
@@ -164,7 +176,7 @@ scripts\_compile-tools.ps1  原生工具编译逻辑（内部脚本，build.bat 
 scripts\deps.py         把 requirements.txt 装进 .pylibs\（打包前自动调用，可单独跑）
 requirements.txt        Python 依赖（pyinstaller / pillow / numpy / opencv-headless）
 src/wztool.py    CLI 主程序（bin\wztool.exe 由 PyInstaller 打包，含 CLI + web 两用）
-vendor\          全部源码与依赖（NoLifeWzToNx、nxmap/nxmob/nxscan/nxchar、NoLifeNx、render_map、Mob.txt）
+vendor\          全部源码与依赖（NoLifeWzToNx、nxmap/nxmob/nxnpc/nxscan/nxchar、NoLifeNx、render_map、Mob.txt）
 bin\             原生工具（随仓库提供，直接能用）+ 打包好的 wztool.exe（双击它 = WebUI）
 webui\cli.html   Web UI 页面（wztool web 服务的前端，浏览/导出/图鉴都在这一页）
 .build\          打包中间产物（wztool\ rsp\ 等），可随时整个删掉

@@ -97,7 +97,7 @@ if not WEBUI.exists() and getattr(sys, "frozen", False):   # 举例：exe 单独
 STATE = ROOT / "workspace.json"                # 记住上次选的工作区
 CN_NX = CACHE / "cn"                           # 国服官方数据转换出的 .nx（写安装目录没权限）
 
-TOOLS = ("NoLifeWzToNx", "nxmap", "nxmob", "nxscan", "nxchar")
+TOOLS = ("NoLifeWzToNx", "nxmap", "nxmob", "nxnpc", "nxscan", "nxchar")
 
 
 class CliError(Exception):
@@ -147,7 +147,7 @@ def tools_ok() -> bool:
 
 def _need_tools() -> None:
     if not tools_ok():
-        raise CliError("bin\\ 里缺原生工具（NoLifeWzToNx/nxmap/nxmob/nxscan/nxchar）—— "
+        raise CliError("bin\\ 里缺原生工具（NoLifeWzToNx/nxmap/nxmob/nxnpc/nxscan/nxchar）—— "
                        "在项目目录跑一次 scripts\\build.bat，它会把缺的编出来", 1)
 
 
@@ -253,8 +253,16 @@ def _render_preview(map_dir: Path, out_png: Path, no_bg: bool = False,
     # v5 = 撤销 v4 的归并：照客户端 TilesObjs::draw 同层 obj 全画完再画 tile
     #      （z 归并会让 L3/L5 的物件盖住地面瓦片，岩路III/军营实测）
     meta = out_png.with_suffix(".meta")
-    version = "native-1x-v22" if modern_bg else "native-1x-v21"
-    stamp = f"{version} no_bg={int(bool(no_bg))} modern_bg={int(bool(modern_bg))}\n"
+    if modern_bg:
+        import hashlib
+        src = map_dir / "map.json"
+        stamp_data = src.read_bytes() if src.exists() else b""
+        stamp = ("native-1x-v24 "
+                 f"no_bg={int(bool(no_bg))} modern_bg=1 "
+                 f"map={hashlib.sha256(stamp_data).hexdigest()}\n")
+    else:
+        stamp = (f"native-1x-v21 no_bg={int(bool(no_bg))} "
+                 f"modern_bg=0\n")
     fresh = out_png.exists() and meta.exists() and meta.read_text() == stamp
     if not fresh:
         import tempfile
@@ -513,6 +521,7 @@ def c_workspace(path: str) -> dict:
     if cn is not None:
         map_nx = CN_NX / "Map.nx"
         mob_nx = CN_NX / "Mob.nx"
+        npc_nx = CN_NX / "Npc.nx"
         char_nx = CN_NX / "Character.nx"
         skill_nx = CN_NX / "Skill.nx"
 
@@ -526,6 +535,8 @@ def c_workspace(path: str) -> dict:
                        "string_nx": (CN_NX / "String.nx").exists(),
                        "mob_nx": mob_nx.exists(),
                        "mob_nx_gb": gb(mob_nx),
+                       "npc_nx": npc_nx.exists(),
+                       "npc_nx_gb": gb(npc_nx),
                        "char_nx": char_nx.exists(),
                        "char_nx_gb": gb(char_nx),
                        "skill_nx": skill_nx.exists(),
@@ -584,7 +595,9 @@ def c_convert(names: list[str], force: bool, log) -> dict:
     工作区是国服官方数据源时忽略 names，直接做国服全量转换（Map.nx + String.nx）。
     """
     if _cn_mode() is not None:
-        return c_convert_cn(log)
+        default = ["String.nx", "Map.nx", "Mob.nx", "Npc.nx", "Character.nx", "Skill.nx"]
+        only = [n for n in names if n] or default
+        return c_convert_cn(log, only)
     ws = _need_ws()
     todo = _convert_pick(ws, names, force)
     if not todo:
@@ -712,10 +725,12 @@ def c_convert_cn(log, only: list[str] | None = None, prog=None) -> dict:
     map_nx = CN_NX / "Map.nx"
     str_nx = CN_NX / "String.nx"
     mob_nx = CN_NX / "Mob.nx"
+    npc_nx = CN_NX / "Npc.nx"
     char_nx = CN_NX / "Character.nx"
     skill_nx = CN_NX / "Skill.nx"
     todo = []
     for name, path in (("String.nx", str_nx), ("Map.nx", map_nx), ("Mob.nx", mob_nx),
+                       ("Npc.nx", npc_nx),
                        ("Character.nx", char_nx), ("Skill.nx", skill_nx)):
         if only and name not in only:
             continue
@@ -727,7 +742,7 @@ def c_convert_cn(log, only: list[str] | None = None, prog=None) -> dict:
 
     # 单项内部进度：wz2nx 不打百分比，用"产物已写大小 / 该项预估大小"估一个，
     # 估算不必精确（目的只是让进度条在几十分钟里持续动起来）
-    EST_MB = {"String.nx": 35, "Map.nx": 21267, "Mob.nx": 8100,
+    EST_MB = {"String.nx": 35, "Map.nx": 21267, "Mob.nx": 8100, "Npc.nx": 6700,
               "Character.nx": 1900, "Skill.nx": 15000}
     cur = {"name": ""}
 
@@ -772,6 +787,13 @@ def c_convert_cn(log, only: list[str] | None = None, prog=None) -> dict:
         log("  Mob.nx 全量转换（约 10 GB 位图，15 分钟上下）…")
         _cn_wz2nx(work, "Mob/_Canvas/_Canvas_000.wz", str(mob_nx), m, "", None, log,
                   sub=_sub)
+    if "Npc.nx" in todo:
+        _start("Npc.nx")
+        # Npc 结构卷的 _outlink 指向 "Npc/_Canvas/..."；wz2nx 会先剥掉卷名
+        # "Npc"，所以 canvas 要挂到根级 "_Canvas"，不能挂在 "Npc/_Canvas"。
+        m = [("_Canvas", "Npc/_Canvas")]
+        _cn_wz2nx(work, "Npc/Npc_000.wz", str(npc_nx), m, "", None, log,
+                  sub=_sub, timeout=7200)
     if "Character.nx" in todo:
         _start("Character.nx")
         # 人物：基卷 Character_000.wz 是光板身体/头（000020XX / 000120XX）的结构，
@@ -1879,6 +1901,7 @@ WZJS_REG = WZJS_MAP / "registry.json.gz"     # spritesheet 注册表（带来源
 #       掉落物图标（Item/Consume/0200 里 02000000 红药水等）走的是 inlink 表
 WZJS_REGVER = 2
 WZJS_BUILT = WZJS_MAP / "built.json"         # {stamp, ver, ids, errs}（断点续跑）
+PORTAL_SHEET = CACHE / "portal" / "portal-sheet.png"  # 客户端传送门动画精灵图
 _wzjsjob: dict = {"running": False, "error": "", "done": 0, "total": 0, "stage": ""}
 _wzjs_lock = threading.Lock()
 
@@ -2009,7 +2032,7 @@ def _map_info_ready() -> bool:
     mapnx = _nx_dir() / "Map.nx"
     if not mapnx.exists():
         return False
-    return (CACHE / f"mapinfo2_{int(mapnx.stat().st_mtime)}.json").exists()
+    return (CACHE / f"mapinfo3_{int(mapnx.stat().st_mtime)}.json").exists()
 
 
 def _map_info_records(log=None) -> dict:
@@ -2022,7 +2045,7 @@ def _map_info_records(log=None) -> dict:
     mapnx = _nx_dir() / "Map.nx"
     if not mapnx.exists():
         return {}
-    cache = CACHE / f"mapinfo2_{int(mapnx.stat().st_mtime)}.json"
+    cache = CACHE / f"mapinfo3_{int(mapnx.stat().st_mtime)}.json"
     if cache.exists():
         try:
             data = json.loads(cache.read_text(encoding="utf-8"))
@@ -2047,7 +2070,12 @@ def _map_info_records(log=None) -> dict:
                 lv = int(row[3])
             except ValueError:
                 lv = 0
-            out[row[0]] = {"name": row[1], "street": row[2], "lv": lv}
+            out[row[0]] = {
+                "name": row[1],
+                "street": row[2],
+                "lv": lv,
+                "link": row[4] if len(row) > 4 else "",
+            }
     out_csv.unlink(missing_ok=True)
     try:
         cache.write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
@@ -2071,11 +2099,18 @@ def _wzjs_registry(w: Path, progress=None) -> dict:
     本来就是主帧。
     """
     stamp = _wzjs_stamp(w)
+    memo_key = str(w)
+    with _WZJS_REGISTRY_LOCK:
+        hit = _WZJS_REGISTRY_MEMO.get(memo_key)
+        if hit and hit[0] == stamp:
+            return hit[1]
     try:
         with gzip.open(WZJS_REG, "rt", encoding="utf-8") as f:
             raw = json.load(f)
         if (raw.get("stamp") == stamp and raw.get("ver") == WZJS_VER
                 and raw.get("regver") == WZJS_REGVER):
+            with _WZJS_REGISTRY_LOCK:
+                _WZJS_REGISTRY_MEMO[memo_key] = (stamp, raw.get("reg"))
             return raw.get("reg")
     except (OSError, ValueError):
         pass
@@ -2092,7 +2127,13 @@ def _wzjs_registry(w: Path, progress=None) -> dict:
         os.replace(tmp, WZJS_REG)
     except OSError:
         pass
+    with _WZJS_REGISTRY_LOCK:
+        _WZJS_REGISTRY_MEMO[memo_key] = (stamp, reg)
     return reg
+
+
+_WZJS_REGISTRY_MEMO: dict[str, tuple[str, dict]] = {}
+_WZJS_REGISTRY_LOCK = threading.Lock()
 
 
 # ---------------------------------------------------------------- 掉落物（图鉴 + 地图合成）
@@ -2349,6 +2390,51 @@ def c_cls_drops() -> dict:
     return _drops_api_cache
 
 
+def _build_portal_sheet(w: Path, reg: dict) -> Path | None:
+    """从怀旧服 spritesheet 提取客户端传送门动画，拼成前端用的透明精灵图。
+
+    素材路径 = Map/Obj/insideRI/inside0/portal/0/0..7（游戏内竖光门 8 帧）；
+    按注册表的 px/py 轴心统一比例、底边对齐，避免逐帧高度不同造成跳动。
+    """
+    from PIL import Image
+    from vendor.clsmap import BundleTex
+    prefix = "Map/Obj/insideRI/inside0/portal/0/"
+    items: list[tuple[int, dict]] = []
+    for key, entry in reg.items():
+        if not key.startswith(prefix):
+            continue
+        try:
+            items.append((int(key.rsplit("/", 1)[-1]), entry))
+        except ValueError:
+            continue
+    items.sort()
+    if len(items) < 2:
+        return None
+    tex = BundleTex(w)
+    frame_w, frame_h, scale = 90, 256, 1.0
+    frames = []
+    for _, entry in items:
+        im = tex.frame(entry)
+        if im is None:
+            continue
+        im = im.convert("RGBA")
+        nw = max(1, round(im.width * scale))
+        nh = max(1, round(im.height * scale))
+        small = im.resize((nw, nh), Image.Resampling.LANCZOS)
+        ox = round(im.width * float(entry.get("px") or 0) * scale)
+        canvas = Image.new("RGBA", (frame_w, frame_h), (0, 0, 0, 0))
+        canvas.alpha_composite(small, (frame_w // 2 - ox, frame_h - nh))
+        frames.append(canvas)
+    if len(frames) < 2:
+        return None
+    sheet = Image.new("RGBA", (frame_w * len(frames), frame_h), (0, 0, 0, 0))
+    for index, frame in enumerate(frames):
+        sheet.alpha_composite(frame, (index * frame_w, 0))
+    PORTAL_SHEET.parent.mkdir(parents=True, exist_ok=True)
+    sheet.save(PORTAL_SHEET)
+    return PORTAL_SHEET
+
+
 def _wzjs_build(log=None) -> None:
     """后台任务：注册表 + 1750 张 WZJS 地图 → .cache\\wzjs-map\\<id>\\。
 
@@ -2374,6 +2460,11 @@ def _wzjs_build(log=None) -> None:
         if not reg:
             raise CliError("spritesheet 注册表是空的（12 个包一个描述符都没解到）"
                            "—— 客户端结构变了？", 1)
+        try:
+            _build_portal_sheet(w, reg)
+        except Exception as exc:                # noqa: BLE001
+            if log:
+                log(f"传送门动画素材提取失败：{type(exc).__name__}: {exc}")
         stamp = _wzjs_stamp(w)
         built: dict = {"stamp": stamp, "ver": WZJS_VER, "mver": WZJS_MVER,
                        "ids": [], "errs": {}, "mobs": []}
@@ -3294,6 +3385,113 @@ def c_mob_icon(raw: str) -> dict:
             "url": f"/preview/{pick.relative_to(CACHE).as_posix()}",
             "w": w, "h": h, "ox": ox, "oy": oy,
             "anims": anims}
+
+
+_NPC_ANIM_MEMO: OrderedDict = OrderedDict()
+
+
+def _ensure_npc_preview(raw: str) -> Path:
+    outdir = CACHE / "npc" / raw
+    if not outdir.exists() or not any(outdir.rglob("*.png")):
+        if outdir.exists():
+            drop_dir(outdir)
+        outdir.parent.mkdir(parents=True, exist_ok=True)
+        _run(["nxnpc", "export", str(outdir), "--only", raw], _nx_dir(),
+             timeout=600)
+    return outdir
+
+
+def _npc_anim_frames(kind_id: str) -> dict:
+    key = str(kind_id)
+    with _MEMO_LOCK:
+        hit = _NPC_ANIM_MEMO.get(key)
+        if hit is not None:
+            _NPC_ANIM_MEMO.move_to_end(key)
+            return hit
+    raw = key.lstrip("0") or "0"
+    raw = raw.zfill(7)
+    try:
+        outdir = _ensure_npc_preview(raw)
+    except Exception:
+        return {}
+    by_name = {p.name: p for p in outdir.rglob("*.png")}
+    anims: dict[str, list] = {}
+    man = outdir / "manifest.csv"
+    if man.exists():
+        for row in list(csv.reader(man.read_text(encoding="utf-8-sig").splitlines()))[1:]:
+            if len(row) < 10 or row[4] not in by_name:
+                continue
+            try:
+                w, h, ox, oy = (int(x) for x in row[5:9])
+            except ValueError:
+                continue
+            ox, oy = _mob_anchor(w, h, ox, oy, by_name[row[4]])
+            anims.setdefault(row[2], []).append((by_name[row[4]], w, h, ox, oy))
+    if not anims:
+        return {}
+    with _MEMO_LOCK:
+        _NPC_ANIM_MEMO[key] = anims
+        while len(_NPC_ANIM_MEMO) > 256:
+            _NPC_ANIM_MEMO.popitem(last=False)
+    return anims
+
+
+_CLS_BUNDLE_TEX: dict[str, object] = {}
+_CLS_BUNDLE_TEX_LOCK = threading.RLock()
+
+
+def _cls_npc_frame(w: Path, entry: dict):
+    with _CLS_BUNDLE_TEX_LOCK:
+        key = str(w)
+        if key not in _CLS_BUNDLE_TEX:
+            from vendor.clsmap import BundleTex
+            _CLS_BUNDLE_TEX[key] = BundleTex(w)
+        return _CLS_BUNDLE_TEX[key].frame(entry)
+
+
+def c_npc_icon(raw: str, cls: bool = False) -> dict:
+    raw = str(raw).strip().lstrip("0") or "0"
+    if cls:
+        w = _cls_w_dir()
+        if w is None:
+            raise CliError("找不到怀旧服数据", 1)
+        reg = _wzjs_registry(w)
+        candidates = (raw.zfill(7), raw.zfill(8), raw)
+        keys = []
+        for cid in candidates:
+            keys = [k for k in reg if k.startswith(f"Npc/{cid}/")]
+            if keys:
+                break
+        if not keys:
+            raise CliError("这个 NPC 没有图片资源", 1)
+        action_order = ("stand", "stand1", "stand2")
+        actions = sorted({k.split("/")[2] for k in keys})
+        action = next((a for a in action_order if a in actions), actions[0])
+        frames = sorted((k for k in keys if k.split("/")[2] == action),
+                        key=lambda k: int(k.rsplit("/", 1)[-1]))
+        entry = reg[frames[0]]
+        png = CACHE / "wzjs-npc" / f"{raw}.png"
+        png.parent.mkdir(parents=True, exist_ok=True)
+        if not png.is_file():
+            with _CLS_BUNDLE_TEX_LOCK:
+                if not png.is_file():
+                    im = _cls_npc_frame(w, entry)
+                    if im is None:
+                        raise CliError("这个 NPC 的图片资源读取失败", 1)
+                    im.save(png)
+        ox = round(entry["w"] * float(entry.get("px") or 0))
+        oy = round(entry["h"] * (1 - float(entry.get("py") or 0)))
+        return {"url": f"/preview/{png.relative_to(CACHE).as_posix()}",
+                "w": entry["w"], "h": entry["h"], "ox": ox, "oy": oy,
+                "action": action}
+    anims_raw = _npc_anim_frames(raw)
+    if not anims_raw:
+        raise CliError("这个 NPC 没有图片资源（现代库需要转换 Npc.wz）", 1)
+    pick, w, h, ox, oy = (anims_raw.get("stand") or
+                          next(iter(anims_raw.values())))[0]
+    return {"url": f"/preview/{pick.relative_to(CACHE).as_posix()}",
+            "w": w, "h": h, "ox": ox, "oy": oy,
+            "action": "stand"}
 
 
 def _read_manifest(outdir: Path, root: Path, url_prefix: str, pngs: list[Path]) -> list[dict]:
@@ -5008,6 +5206,8 @@ def _map_cache_fresh(outdir: Path) -> bool:
         mj = json.loads((outdir / "map.json").read_text(encoding="utf-8"))
         if "miniMap" not in mj:
             return False
+        if mj.get("cacheV") != 2:
+            return False
         for slot, b in enumerate(mj.get("back", [])):
             if "ox" not in b or "oy" not in b or b.get("slot") != slot:
                 return False
@@ -5255,22 +5455,39 @@ def c_map_all(workers: int = 2, log=None, prog=None) -> dict:
             "elapsed_min": round((time.time() - t0) / 60, 1)}
 
 
+def _minimap_xy(mm: dict, x, y) -> tuple[float, float]:
+    """世界坐标 → 小地图 PNG 像素；预览 HUD、窗口导出、寻路数据共用唯一映射。"""
+    scale = float(mm.get("scale") or 1.0) or 1.0
+    cx = float(mm.get("center_x") or 0)
+    cy = float(mm.get("center_y") or 0)
+    sx = float(mm.get("sx") or 1.0)
+    sy = float(mm.get("sy") or 1.0)
+    bx = float(mm.get("bbox_x") or 0)
+    by = float(mm.get("bbox_y") or 0)
+    return (round((float(x) + cx) / scale * sx - bx, 1),
+            round((float(y) + cy) / scale * sy - by, 1))
+
+
 def _minimap_payload(outdir: Path, root: Path, mj: dict, meta: dict) -> dict | None:
     """把 nxmap 导出的 miniMap 数据整理成前端可直接渲染的小地图。
 
     客户端 UIMiniMap 的坐标规则（UIMiniMap.cpp）：
         scale = 2^mag；画布像素 = (世界坐标 + centerX/centerY) / scale
     传送门只画 pt=2 的（update_static_markers 同款）；怪/NPC 用 cy 落地，
-    与 life_points 一致。坐标换算在这里做完，前端只管按百分比摆点。
+    与 life_points 一致。坐标换算在这里做完，前端只按像素摆点。
     """
     mm = mj.get("miniMap")
     if not (mm and mm.get("img")):
         return None
     nx_cw, nx_ch = int(mm.get("cw") or 0), int(mm.get("ch") or 0)
-    # 怀旧服 Unity 客户端显示的是 bundle 里的 canvas（Mask 视口 + 可平移 Canvas），
-    # 与 NX 预烘焙的 miniMap/canvas 不是同一套素材。库里有就优先用 bundle 图。
+    # 怀旧服 Unity 客户端显示的是 bundle 里的 canvas（Mask 视口 + 可平移 Canvas）。
+    # 只有 WZJS 怀旧服管线能取这张图，现代服绝不能因同名 id 串到怀旧服素材。
     bundle = CLS_MMIDX / f"{outdir.name}.png"
-    use_bundle = bundle.is_file()
+    try:
+        outdir.relative_to(WZJS_MAP)
+        use_bundle = bundle.is_file()
+    except ValueError:
+        use_bundle = False
     canvas = outdir / "img" / str(mm["img"])
     auto = False
     if (mm.get("cw") or 0) <= 1:
@@ -5294,8 +5511,8 @@ def _minimap_payload(outdir: Path, root: Path, mj: dict, meta: dict) -> dict | N
         scale = 1.0
     cx, cy = float(mm.get("centerX", 0)), float(mm.get("centerY", 0))
 
-    # 现代 NX canvas 直接以 (0,0) 对齐；怀旧服 bundle canvas 是 alpha bbox 裁剪图，
-    # 才会在 use_bundle 分支里换算裁剪起点。这里先给共用坐标函数兜底初值。
+    # 现代 NX canvas 直接以 (0,0) 对齐；怀旧服 bundle canvas 是完整 canvas 按
+    # alpha bbox 做的 1:1 裁剪图，所以这里只换算裁剪起点，不能按整图尺寸再缩放。
     bx, by = 0, 0
     if use_bundle:
         try:
@@ -5313,25 +5530,33 @@ def _minimap_payload(outdir: Path, root: Path, mj: dict, meta: dict) -> dict | N
         view_h = ch
         scroll_max = 0
         crop_y = 0
-        sx = cw / nx_cw if nx_cw else 1.0
-        sy = ch / nx_ch if nx_ch else 1.0
-        # 库里的 PNG 是按 alpha bbox 裁出来的，不等于完整 canvas 的 (0,0)。
-        # 世界坐标换算出来的 canvas 像素是「完整 canvas 坐标」，
-        # 画到 bbox 图上要再减去裁剪起点，否则标记整体偏右下。
+        sx = sy = 1.0
+        # 完整 canvas 的 alpha bbox 与 bundle PNG 尺寸一致；万一客户端以后改了
+        # 导出尺寸，仍按 bbox → PNG 的真实比例换算，而不是拿 nx_cw/nx_ch 压缩。
         try:
             full = next((outdir / "img").glob(f"*_{outdir.name}_miniMap_canvas.png"), None)
             if full:
-                bx, by = _Img.open(full).convert("RGBA").getbbox()[:2]
+                from PIL import Image as _FullImg
+                bbox = _FullImg.open(full).convert("RGBA").getbbox()
+                if bbox:
+                    bx, by, right, bottom = bbox
+                    bw, bh = right - bx, bottom - by
+                    if bw > 0 and bh > 0:
+                        sx = cw / bw
+                        sy = ch / bh
         except Exception:                       # noqa: BLE001
-            bx, by = 0, 0
+            bx, by, sx, sy = 0, 0, 1.0, 1.0
     else:
         view_h, crop_y, scroll_max, sx, sy = 0, 0, 0, 1.0, 1.0
+
+    mapping = {"center_x": cx, "center_y": cy, "scale": scale,
+               "sx": sx, "sy": sy, "bbox_x": bx, "bbox_y": by}
 
     def px(x, y) -> dict:
         # 完整 canvas 坐标（不扣镜头）。地形/所有标记/玩家点都挂在同一个内容层里，
         # 一起随视口平移 —— 静态导出才在 _minimap_composite 里按 crop_y 裁一次。
-        return {"x": round((float(x) + cx) / scale * sx - bx, 1),
-                "y": round((float(y) + cy) / scale * sy - by, 1)}
+        qx, qy = _minimap_xy(mapping, x, y)
+        return {"x": qx, "y": qy}
 
     prefix = "/preview/" if root is CACHE else "/exports/"
     if use_bundle:
@@ -5368,6 +5593,9 @@ def _minimap_payload(outdir: Path, root: Path, mj: dict, meta: dict) -> dict | N
     return {"url": url,
             "img_file": str(canvas),
             "src": "bundle" if use_bundle else ("auto" if auto else "nx"),
+            # 经典版精灵是“顶边落地面”的锚点；bundle 小地图按 minimap_px 绘制
+            # 会让标记整体下沉一个身位，这里单独把标记顶边上提 7px。
+            "marker_top_offset_px": -7 if use_bundle else 0,
             "view_h": view_h or ch, "crop_y": crop_y,
             # 镜头可平移范围：人物跟随时 clamp(py - view_h/2, 0, scroll_max)
             "scroll_max": scroll_max,
@@ -5376,6 +5604,7 @@ def _minimap_payload(outdir: Path, root: Path, mj: dict, meta: dict) -> dict | N
             "cv_bottom": 4 if use_bundle else 2,
             # 世界坐标 → 完整 canvas 像素的缩放（黄点/镜头联动用，与 px() 同款）
             "sx": sx, "sy": sy,
+            "bbox_x": bx, "bbox_y": by,
             "w": mm.get("w"), "h": mm.get("h"),
             "cw": cw, "ch": ch,
             "center_x": mm.get("centerX"), "center_y": mm.get("centerY"),
@@ -5599,6 +5828,18 @@ def _map_export_inner(ws: Path, mid: str, preview: bool, mobs: bool, density: in
                           "w": round(bw * s), "h": round(bh * s)},
               "vr": vr,
               "life_points": points,
+              "npc_points": [
+                  {"id": str(l.get("id", "")).lstrip("0"),
+                   "x": float(l.get("x", 0)),
+                   "y": float(l.get("cy") if l.get("fh") and l.get("cy") is not None
+                              else l.get("y", 0))}
+                  for l in mj.get("life", []) if l.get("type") == "n"],
+              # 大地图传送门叠加只画 pt=2（游戏里可见的传送口）；pt=0 是出生点
+              "portal_points": [
+                  {"pn": p.get("pn", ""), "x": float(p.get("x", 0)),
+                   "y": float(p.get("y", 0)), "tm": p.get("tm", ""),
+                   "tn": p.get("tn", "")}
+                  for p in mj.get("portal", []) if p.get("pt") == 2],
               # 全部地面段 [x1,y1,x2,y2]：前端随机摆怪时做贴地插值
               "foothold_segs": [[f["x1"], f["y1"], f["x2"], f["y2"]]
                                 for f in mj.get("foothold", [])],
@@ -5860,6 +6101,7 @@ def _minimap_composite(export: dict, out: Path, zoom: int = 2) -> Path:
     # bundle 模式：静态导出没有「当前人物位置」，用后端给的底部对齐兜底镜头
     # 裁一帧 view_h 高的视口；标记坐标是完整 canvas 坐标，画之前扣掉镜头偏移。
     off_y = int(mm.get("crop_y") or 0)
+    marker_offset = int(mm.get("marker_top_offset_px") or 0)
     if mm.get("src") == "bundle" and mm.get("view_h"):
         vh = int(mm["view_h"])
         img = img.crop((0, off_y, img.width, min(img.height, off_y + vh)))
@@ -5871,9 +6113,9 @@ def _minimap_composite(export: dict, out: Path, zoom: int = 2) -> Path:
         img.alpha_composite(p, (int(x) - p.width // 2, int(y) - off_y))
 
     for n in mm.get("npcs", []):
-        mark("npc", n["x"], n["y"])
+        mark("npc", n["x"], n["y"] + marker_offset)
     for p in mm.get("portals", []):
-        mark("portal", p["x"], p["y"])
+        mark("portal", p["x"], p["y"] + marker_offset)
     win = _cls_window(img, export.get("street_name", ""), export.get("name", ""),
                       int(mm.get("cv_top", 15)), int(mm.get("cv_bottom", 2)))
     out = Path(out)
@@ -5922,25 +6164,22 @@ def cmd_map_minimap(a) -> int:
 
 # ── 寻路数据包（map-pathdata）──────────────────────────────────────────────
 # 给「游戏里识别地形 / 绳子 → 自动寻路」用：一次性导出小地图 + 拼接好的整图 +
-# 地形(foothold) / 绳梯 / 传送门标注。所有几何同时给 3 套坐标（世界 / 整图像素 /
+# 地形(foothold) / 绳梯 / 传送门 / NPC 标注。大图合成真实 NPC 立绘与传送门素材，
+# 小地图复用客户端 HUD 标记，坐标与预览小地图同源；所有几何同时给 3 套坐标（世界 / 整图像素 /
 # 小地图像素）并写明换算公式，避免下游各自猜坐标系。
-PATHDATA_VER = 1
+PATHDATA_VER = 8
 
 
 def c_map_pathdata(mid: str, cls: bool = False, out: str = "") -> dict:
     """导出当前地图的寻路数据包 → .exports/pathdata/mod|cls/<id>/。
 
     产物：
-      fullmap.png            拼接好的整张大图（1:1，带背景，= 客户端把 tiles/objs 拼完的图）
-      fullmap_nobg.png       同上的透明底版（不含 back 层，便于 CV / 叠加）
-      minimap.png            游戏内小地图 canvas 原图（bundle 优先，否则 NX / 兜底图）
+      fullmap.png            透明底整图（1:1，不含 back 层）+ 真实 NPC 立绘/传送门素材
+      minimap.png            小地图 canvas + 客户端同款传送门(蓝圈)/NPC(绿点)标记
       annotations.json       全部标注 + 三套坐标 + 换算公式（foothold 带
                              id/prev/next/layer 拓扑、绳梯类型、传送门目标）
-      fullmap_annotated.png  把标注画到整图上的可视化核对图
-      minimap_annotated.png  把标注画到小地图 canvas 上的可视化核对图
     """
-    from PIL import Image, ImageDraw
-    import shutil
+    from PIL import Image
 
     mid = str(mid).strip()
     d = c_map_export(mid, preview=True, cls=bool(cls), no_bg=True)
@@ -5955,6 +6194,10 @@ def c_map_pathdata(mid: str, cls: bool = False, out: str = "") -> dict:
     outdir = Path(out) if out else EXPORTS / "pathdata" / source / mid
     outdir.mkdir(parents=True, exist_ok=True)
 
+    for stale in ("fullmap.png", "fullmap_nobg.png", "fullmap_bare.png",
+                  "minimap_canvas.png"):
+        (outdir / stale).unlink(missing_ok=True)
+
     def w2f(x, y):
         """世界坐标 → 整图 PNG 像素（render_file 画布 = map_bounds 外扩 pad40，1:1）。"""
         return (round((float(x) - minx) * s, 1), round((float(y) - miny) * s, 1))
@@ -5965,37 +6208,27 @@ def c_map_pathdata(mid: str, cls: bool = False, out: str = "") -> dict:
         mcx, mcy = float(mm.get("center_x") or 0), float(mm.get("center_y") or 0)
         msc = float(mm.get("scale") or 1) or 1.0
         msx, msy = float(mm.get("sx") or 1), float(mm.get("sy") or 1)
+        mbx, mby = float(mm.get("bbox_x") or 0), float(mm.get("bbox_y") or 0)
 
         def w2m(x, y):
-            """世界坐标 → 小地图 canvas 像素（UIMiniMap.cpp / _minimap_payload 同款）。"""
-            return (round((float(x) + mcx) / msc * msx, 1),
-                    round((float(y) + mcy) / msc * msy, 1))
+            """世界坐标 → 小地图 PNG 像素（_minimap_payload / 预览 HUD 唯一映射）。"""
+            return _minimap_xy(mm, x, y)
     else:
         def w2m(x, y):
             return None
 
-    # ── 图片：直接复制缓存里的成品，不重新渲染 ────────────────────────────
+    # ── 图片：只输出带标记的大地图 / 小地图，不再附带无标记底图 ────────────
     files: dict[str, str] = {}
-
-    def put(src, name):
-        p = Path(src) if src else None
-        if not p or not p.is_file():
-            return None
-        dst = outdir / name
-        shutil.copy2(p, dst)
-        files[name] = name
-        return dst
-
-    full_bg = put(cache_dir / "preview_nobg.png", "fullmap_nobg.png")
-    mm_img = put(mm_file if has_mm else None, "minimap.png")
+    full_src = cache_dir / "preview_nobg.png"
+    mm_src = mm_file if has_mm else None
 
     im_size = {"w": ov["w"], "h": ov["h"]}
-    if full_bg:
-        with Image.open(full_bg) as _im:
+    if full_src.is_file():
+        with Image.open(full_src) as _im:
             im_size = {"w": _im.width, "h": _im.height}
     mm_size = None
-    if mm_img:
-        with Image.open(mm_img) as _im:
+    if mm_src:
+        with Image.open(mm_src) as _im:
             mm_size = {"w": _im.width, "h": _im.height}
 
     # ── 标注：世界坐标为主，附整图 / 小地图像素 ────────────────────────────
@@ -6098,6 +6331,128 @@ def c_map_pathdata(mid: str, cls: bool = False, out: str = "") -> dict:
             e["minimap_px"] = [m1[0], m1[1]]
         NPCS.append(e)
 
+    # 小地图像素以预览 HUD 的 _minimap_payload 为准：bundle canvas 可能按
+    # alpha bbox 裁剪，w2m 已补偏移，这里再对齐一次保证标注与图像同源。
+    mm_portals = mm.get("portals", [])
+    mm_npcs = mm.get("npcs", [])
+    marker_top_offset = int(mm.get("marker_top_offset_px") or 0)
+    pi = 0
+    for e in PT:
+        if e.get("pt") != 2:
+            continue
+        if pi < len(mm_portals):
+            e["minimap_px"] = [mm_portals[pi]["x"], mm_portals[pi]["y"]]
+            pi += 1
+    for index, e in enumerate(NPCS):
+        if index < len(mm_npcs):
+            e["minimap_px"] = [mm_npcs[index]["x"], mm_npcs[index]["y"]]
+    for e in PT + NPCS:
+        q = e.get("minimap_px")
+        if q:
+            e["minimap_marker_px"] = [q[0], q[1] + marker_top_offset]
+
+    # 小地图标记直接复用客户端 HUD 素材（portal.png 蓝圈 / npc.png 绿点），
+    # 与预览小地图完全同款；大图只合成真实 NPC 立绘和传送门素材，不打标记点。
+    MARK_FILES = {"portal": MMUI_STATIC / "cls" / "marks" / "portal.png",
+                  "npc": MMUI_STATIC / "cls" / "marks" / "npc.png"}
+
+    def draw_client_marks(src, name, points, zoom):
+        if not src:
+            return
+        try:
+            with Image.open(src) as im:
+                canvas = im.convert("RGBA")
+                for x, y, kind in points:
+                    with Image.open(MARK_FILES[kind]) as raw:
+                        mark = raw.convert("RGBA")
+                    if zoom != 1:
+                        mark = mark.resize((mark.width * zoom, mark.height * zoom),
+                                           Image.NEAREST)
+                    left = round(float(x) - mark.width / 2)
+                    top = (round(float(y)) if zoom == 1
+                           else round(float(y) - mark.height / 2))
+                    canvas.paste(mark, (left, top), mark)
+                canvas.save(outdir / name)
+                files[name] = name
+        except OSError:
+            pass
+
+    def draw_fullmap_sprites(src):
+        """大图合成：真实 NPC 立绘（按 ox/oy 落点）+ 游戏传送门素材。
+
+        传送门沿用预览页画法：90x256 精灵帧，底部对齐传送点再下移 8px；
+        取 alpha 总量最大的一帧，导出静态图时视觉上最接近游戏里的发光门。
+        """
+        if not src:
+            return
+        sheet = PORTAL_SHEET if PORTAL_SHEET.is_file() else \
+            WEBUI / "assets" / "portal" / "portal-sheet.png"
+        portal_frame = None
+        if sheet.is_file():
+            try:
+                with Image.open(sheet) as sraw:
+                    fw = 90
+                    fh = sraw.height
+                    count = sraw.width // fw
+                    if count > 0:
+                        scores = []
+                        for i in range(count):
+                            alpha = sraw.crop((i * fw, 0, (i + 1) * fw, fh))
+                            hist = alpha.getchannel("A").histogram()
+                            scores.append((sum(a * n for a, n in enumerate(hist)), i))
+                        _, best = max(scores)
+                        portal_frame = (sraw.crop((best * fw, 0, (best + 1) * fw, fh))
+                                        .convert("RGBA"))
+            except OSError:
+                portal_frame = None
+        try:
+            with Image.open(src) as im:
+                canvas = im.convert("RGBA")
+                for e in NPCS:
+                    try:
+                        try:
+                            ic = c_npc_icon(e["id"], cls=cls)
+                        except CliError:
+                            if not cls:
+                                continue
+                            npc_cache = CACHE / "npc" / e["id"].zfill(7)
+                            if not npc_cache.is_dir() or not any(npc_cache.rglob("*.png")):
+                                continue
+                            ic = c_npc_icon(e["id"], cls=False)
+                        with Image.open(CACHE / ic["url"].removeprefix("/preview/")) as raw:
+                            spr = raw.convert("RGBA")
+                        size = (round(ic["w"] * s), round(ic["h"] * s))
+                        if size != (spr.width, spr.height):
+                            spr = spr.resize(size, Image.Resampling.LANCZOS)
+                        px = round(e["fullmap_px"][0] - ic["ox"] * s)
+                        py = round(e["fullmap_px"][1] - ic["oy"] * s)
+                        canvas.alpha_composite(spr, (px, py))
+                    except (CliError, OSError, ValueError, KeyError):
+                            continue
+                if portal_frame:
+                    px = round(portal_frame.width / 2)
+                    for e in PT:
+                        if e.get("pt") != 2:
+                            continue
+                        x, y = e["fullmap_px"]
+                        canvas.alpha_composite(portal_frame,
+                                               (round(x) - px,
+                                                round(y) + 8 - portal_frame.height))
+                canvas.save(outdir / "fullmap.png")
+                files["fullmap.png"] = "fullmap.png"
+        except OSError:
+            pass
+
+    mm_marks = ([(p["x"], p["y"] + marker_top_offset, "portal")
+                 for p in mm_portals]
+                + [(n["x"], n["y"] + marker_top_offset, "npc")
+                   for n in mm_npcs])
+    draw_fullmap_sprites(full_src if full_src.is_file() else None)
+    draw_client_marks(mm_src, "minimap.png", mm_marks, 1)
+    full_png = outdir / "fullmap.png"
+    if not full_png.is_file():
+        full_png = None
+
     files["annotations.json"] = "annotations.json"   # 清单里也包含自己
 
     counts = {"footholds": len(FH),
@@ -6117,6 +6472,14 @@ def c_map_pathdata(mid: str, cls: bool = False, out: str = "") -> dict:
             "bbox_* 里的 ±2 / bbox_pad 只是给检测框留面积：WZ 原始数据是线段 / 中心线，不是方框。",
             "ladders_ropes[].bbox_pad 是约定半宽（梯子 14 / 绳子 7 世界像素），不是精确素材宽度。",
             "portals[].target_map = 999999999 表示出生点 / 无跨图目标；pt=2 是游戏里可见的传送口。",
+            "fullmap.png 合成真实 NPC 立绘（按 ox/oy 站位）和游戏传送门素材；"
+            "怀旧服缺图的 NPC 只回退读取已转换的 Npc.nx 缓存，不在导出时解包；"
+            "minimap.png 叠客户端 HUD 同款传送门(蓝圈)/NPC(绿点)标记。"
+            "不再输出 fullmap_nobg.png / fullmap_bare.png / minimap_canvas.png 这些底图。",
+            "怀旧服 canvas 由数据转换阶段生成的完整 miniMap canvas 按 alpha bbox 1:1 裁出；"
+            "preview HUD、minimap.png 与 minimap_px 共用 _minimap_xy，不额外缩放或下移。",
+            "经典版小地图标记顶边上提 marker_top_offset_px；minimap_px 保持地面坐标，"
+            "minimap_marker_px 才是标记顶边坐标。",
         ],
         "files": sorted(files.keys()),
         "coord": {
@@ -6124,13 +6487,17 @@ def c_map_pathdata(mid: str, cls: bool = False, out: str = "") -> dict:
             "world_to_fullmap": f"fullmap_px = (world - ({minx}, {miny})) * {s}",
             "fullmap_to_world": f"world = fullmap_px / {s} + ({minx}, {miny})",
             "world_to_minimap": (f"minimap_px = ((world + ({mcx}, {mcy})) / {msc})"
-                                 f" * ({msx}, {msy})" if has_mm else "本图没有小地图 canvas"),
+                                 f" * ({msx}, {msy}) - ({mbx}, {mby})"
+                                 if has_mm else "本图没有小地图 canvas"),
+            "minimap_marker_px": "预览 HUD / 导出 PNG 上标记顶边的落点；"
+                                  "经典版 = minimap_px + marker_top_offset_px",
         },
         "fullmap": {**im_size, "minx": minx, "miny": miny, "s": s,
-                    "file": "fullmap_nobg.png" if full_bg else None},
+                    "file": "fullmap.png" if full_png else None},
         "minimap": ({"file": "minimap.png", **(mm_size or {}),
                      "src": mm.get("src"), "center_x": mcx, "center_y": mcy,
                      "mag": mm.get("mag"), "scale": msc, "sx": msx, "sy": msy,
+                     "marker_top_offset_px": mm.get("marker_top_offset_px", 0),
                      "view_h": mm.get("view_h"), "scroll_max": mm.get("scroll_max")}
                     if has_mm else None),
         "counts": counts,
@@ -6150,7 +6517,7 @@ def c_map_pathdata(mid: str, cls: bool = False, out: str = "") -> dict:
 
     return {"map": mid, "name": d.get("name", ""), "dir": str(outdir),
             "source": source,
-            "url": url_of("fullmap_nobg.png"),
+            "url": url_of("fullmap.png"),
             "minimap_url": url_of("minimap.png"),
             "json_url": url_of("annotations.json"),
             "fullmap": im_size, "files": sorted(files.keys()), "counts": counts}
@@ -7681,6 +8048,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self._api(c_mobmaps)
         elif path.startswith("/api/mob/icon/"):
             self._api(c_mob_icon, path.rsplit("/", 1)[-1])
+        elif path.startswith("/api/npc/icon/"):
+            qs = urllib.parse.parse_qs(u.query)
+            self._api(c_npc_icon, path.rsplit("/", 1)[-1],
+                      (qs.get("cls") or ["0"])[0] in ("1", "true", "yes"))
         elif path.startswith("/api/mob/") and path.endswith("/maps"):
             self._api(c_mob_maps, path[len("/api/mob/"):-len("/maps")])
         elif path == "/api/maps":
@@ -7769,6 +8140,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         elif path.startswith("/preview/"):
             self._send_file(CACHE / urllib.parse.unquote(path[len("/preview/"):]),
                             "image/png")
+        elif path == "/portal-sheet":
+            p = PORTAL_SHEET if PORTAL_SHEET.is_file() else WEBUI / "assets" / "portal" / "portal-sheet.png"
+            self._send_file(p, "image/png")
         elif path.startswith("/exports/"):
             self._send_file(EXPORTS / urllib.parse.unquote(path[len("/exports/"):]),
                             "image/png")
@@ -7891,12 +8265,13 @@ def _web_convert(names: list[str], force: bool) -> dict:
     mapinfo_todo = False
     if _cn_mode() is not None:
         paths = {"String.nx": CN_NX / "String.nx", "Map.nx": CN_NX / "Map.nx",
-                 "Mob.nx": CN_NX / "Mob.nx", "Character.nx": CN_NX / "Character.nx",
-                 "Skill.nx": CN_NX / "Skill.nx"}
+                 "Mob.nx": CN_NX / "Mob.nx", "Npc.nx": CN_NX / "Npc.nx",
+                 "Character.nx": CN_NX / "Character.nx", "Skill.nx": CN_NX / "Skill.nx"}
         # 只转用户点名的那几项（names 为空才退回「缺什么转什么」）
-        todo_names = [n for n in ("String.nx", "Map.nx", "Mob.nx",
+        todo_names = [n for n in ("String.nx", "Map.nx", "Mob.nx", "Npc.nx",
                                   "Character.nx", "Skill.nx")
-                      if (not names or n in names) and not paths[n].exists()]
+                      if (not names or n in names)
+                      and not paths[n].exists()]
         # 怀旧服小地图库（mxdclassic）没建好 → 并进这次任务，转完自动建
         cls_todo = _cls_w_dir() is not None and not _cls_ready() and not _clsjob["running"]
         # 伤害数字库（Effect/BasicEff 的 No* 数字集）没建好 → 一样并进这次任务
@@ -8078,6 +8453,7 @@ def _web_reconvert() -> dict:
             need = [n for n, p in (("String.nx", CN_NX / "String.nx"),
                                    ("Map.nx", CN_NX / "Map.nx"),
                                    ("Mob.nx", CN_NX / "Mob.nx"),
+                                   ("Npc.nx", CN_NX / "Npc.nx"),
                                    ("Character.nx", CN_NX / "Character.nx"),
                                    ("Skill.nx", CN_NX / "Skill.nx")) if not p.exists()]
             if need:
@@ -8533,11 +8909,10 @@ def build_parser() -> argparse.ArgumentParser:
     _j(p); p.set_defaults(fn=cmd_map_minimap)
 
     p = sub.add_parser("map-pathdata",
-                       help="导出寻路数据包（小地图 + 拼接全图 + 地形/绳梯/传送门标注）",
-                       epilog="→ .exports/pathdata/mod|cls/<id>/：fullmap.png（拼接好的整图 1:1）/ "
-                              "fullmap_nobg.png /\n"
-                              "minimap.png / annotations.json / fullmap_annotated.png / "
-                              "minimap_annotated.png。\n"
+                       help="导出寻路数据包（真实 NPC/传送门大地图 + 带标记小地图 + 地形/绳梯/传送门/NPC 标注）",
+                       epilog="→ .exports/pathdata/mod|cls/<id>/：fullmap.png（透明底整图 1:1，"
+                              "含真实 NPC 立绘/传送门素材）/ minimap.png（小地图含同款标记）/\n"
+                              "annotations.json。\n"
                               "annotations.json 里每类标注同时给 world / fullmap_px / "
                               "minimap_px 三套坐标\n"
                               "+ 换算公式；foothold 带 id/prev/next/layer 拓扑，供游戏内识别地形\n"
