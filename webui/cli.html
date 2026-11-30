@@ -4405,6 +4405,7 @@ async function exportPathData() {
     if (d.json_url) links.push(`<a href="${d.json_url}${v}" target="_blank">📄 annotations.json</a>`);
     if (d.url) links.push(`<a href="${d.url}${v}" target="_blank">🗺 大地图（含 NPC 立绘 / 传送门）</a>`);
     if (d.minimap_url) links.push(`<a href="${d.minimap_url}${v}" target="_blank">🧭 小地图（带标记）</a>`);
+    if (d.mask_url) links.push(`<a href="${d.mask_url}${v}" target="_blank">🎭 小地图遮罩</a>`);
     if (links.length) html += `<div class="row" style="margin-top:6px">${links.join(" · ")}</div>`;
     if (d.url) html += `<img class="expthumb" src="${d.url}${v}" alt="大地图（含 NPC 立绘 / 传送门）">`;
     out.innerHTML = html;

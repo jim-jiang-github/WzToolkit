@@ -156,8 +156,9 @@ CLI 与 Web 共用同一套导出逻辑；所有子命令支持 `--json`，
     `(max(10, 窗宽/2 - canvas宽/2), 20)`。页面里同样可拖动（等价改 PosMINIMAP）、
     双击归位。
 - 「**导出寻路数据**」只输出 `annotations.json`、`fullmap.png`、
-  `minimap.png` 三个文件；大图合成真实 NPC 立绘与游戏传送门素材，不再打 NPC 绿点，
-  小地图保留客户端同款传送门 / NPC 标记，
+  `minimap.png`、`minimap_mask.png` 四个文件；大图合成真实 NPC 立绘与游戏传送门素材，
+  不再打 NPC 绿点，小地图保留客户端同款传送门 / NPC 标记，
+  mask 用 canvas 不透明区域生成（白=静态地形，黑=透明动态区），
   不再额外生成 `fullmap_nobg.png` / `fullmap_bare.png` / `minimap_canvas.png`。
 - **截图找地图**：地图列表的「🖼 找图」按钮 → 弹窗里 Ctrl+V 粘贴游戏截图
   （截小地图或整窗都行）、也可拖入图片文件 → 与全库地图的 `miniMap/canvas`

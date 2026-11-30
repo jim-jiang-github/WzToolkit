@@ -1575,6 +1575,7 @@ def c_map_imgsearch(image: str) -> dict:
 # streetName/mapName/mapDesc/ObjectName）——早先「名字由服务器下发」的判断是错的。
 
 CLS_MMIDX = CACHE / "minimap-cls"
+CLS_MASKS = CLS_MMIDX / "masks"
 CLS_THUMBS_NPZ = CLS_MMIDX / "thumbs.npz"
 CLS_SIGVER = 4                              # 签名算法版本：4=填 UI 底色（3=多视口，2=底部视口，1=整张）
 CLS_VIEWPORTS = 3                           # 镜头跟随人物，签名按三个视口窗口各存一份
@@ -2661,6 +2662,7 @@ def _cls_build() -> None:
         if CLS_MMIDX.exists():
             drop_dir(CLS_MMIDX)                  # 旧库整目录进 trash，不逐文件删
         CLS_MMIDX.mkdir(parents=True, exist_ok=True)
+        CLS_MASKS.mkdir(parents=True, exist_ok=True)
         index: dict[str, dict] = {}
         for o in env.objects:
             if o.type.name != "Texture2D":
@@ -2688,6 +2690,9 @@ def _cls_build() -> None:
             al = (bgra[:, :, 3:4].astype(np.float32) / 255.0)
             bgra[:, :, :3] = (bgra[:, :, :3].astype(np.float32) * al).astype(np.uint8)
             cv2.imwrite(str(CLS_MMIDX / f"{mid}.png"), bgra)
+            # mask 在建库时一并落盘：导出寻路包/比对地图时直接读二值图，不再扫 PNG。
+            cv2.imwrite(str(CLS_MASKS / f"{mid}.png"),
+                        np.where(crop[:, :, 3] >= 128, 255, 0).astype(np.uint8))
             index[mid] = {"cw": w, "ch": h, "x0": x0, "y0": y0}
             _clsjob["done"] = len(index)
         if not index:
@@ -6167,7 +6172,7 @@ def cmd_map_minimap(a) -> int:
 # 地形(foothold) / 绳梯 / 传送门 / NPC 标注。大图合成真实 NPC 立绘与传送门素材，
 # 小地图复用客户端 HUD 标记，坐标与预览小地图同源；所有几何同时给 3 套坐标（世界 / 整图像素 /
 # 小地图像素）并写明换算公式，避免下游各自猜坐标系。
-PATHDATA_VER = 8
+PATHDATA_VER = 9
 
 
 def c_map_pathdata(mid: str, cls: bool = False, out: str = "") -> dict:
@@ -6176,6 +6181,7 @@ def c_map_pathdata(mid: str, cls: bool = False, out: str = "") -> dict:
     产物：
       fullmap.png            透明底整图（1:1，不含 back 层）+ 真实 NPC 立绘/传送门素材
       minimap.png            小地图 canvas + 客户端同款传送门(蓝圈)/NPC(绿点)标记
+      minimap_mask.png       小地图静态地形遮罩（白=不透明地形，黑=透明动态区）
       annotations.json       全部标注 + 三套坐标 + 换算公式（foothold 带
                              id/prev/next/layer 拓扑、绳梯类型、传送门目标）
     """
@@ -6195,7 +6201,7 @@ def c_map_pathdata(mid: str, cls: bool = False, out: str = "") -> dict:
     outdir.mkdir(parents=True, exist_ok=True)
 
     for stale in ("fullmap.png", "fullmap_nobg.png", "fullmap_bare.png",
-                  "minimap_canvas.png"):
+                  "minimap_canvas.png", "minimap_mask.png"):
         (outdir / stale).unlink(missing_ok=True)
 
     def w2f(x, y):
@@ -6449,6 +6455,27 @@ def c_map_pathdata(mid: str, cls: bool = False, out: str = "") -> dict:
                    for n in mm_npcs])
     draw_fullmap_sprites(full_src if full_src.is_file() else None)
     draw_client_marks(mm_src, "minimap.png", mm_marks, 1)
+    mm_mask_file = None
+    if mm_src:
+        cached = CLS_MASKS / f"{mid}.png" if source == "cls" else None
+        mask = None
+        if cached is not None and cached.is_file():
+            try:
+                with Image.open(cached) as cached_im:
+                    mask = cached_im.convert("L")
+            except OSError:
+                mask = None
+        if mask is None:
+            try:
+                with Image.open(mm_src) as raw:
+                    mask = raw.getchannel("A").point(lambda a: 255 if a >= 128 else 0)
+            except (OSError, ValueError):
+                mask = None
+        if mask is not None:
+            mask_file = outdir / "minimap_mask.png"
+            mask.convert("L").save(mask_file)
+            files["minimap_mask.png"] = "minimap_mask.png"
+            mm_mask_file = mask_file
     full_png = outdir / "fullmap.png"
     if not full_png.is_file():
         full_png = None
@@ -6474,7 +6501,8 @@ def c_map_pathdata(mid: str, cls: bool = False, out: str = "") -> dict:
             "portals[].target_map = 999999999 表示出生点 / 无跨图目标；pt=2 是游戏里可见的传送口。",
             "fullmap.png 合成真实 NPC 立绘（按 ox/oy 站位）和游戏传送门素材；"
             "怀旧服缺图的 NPC 只回退读取已转换的 Npc.nx 缓存，不在导出时解包；"
-            "minimap.png 叠客户端 HUD 同款传送门(蓝圈)/NPC(绿点)标记。"
+            "minimap.png 叠客户端 HUD 同款传送门(蓝圈)/NPC(绿点)标记；"
+            "minimap_mask.png 用 canvas alpha 生成（白=静态地形），比对时跳过天空/背景动态区。",
             "不再输出 fullmap_nobg.png / fullmap_bare.png / minimap_canvas.png 这些底图。",
             "怀旧服 canvas 由数据转换阶段生成的完整 miniMap canvas 按 alpha bbox 1:1 裁出；"
             "preview HUD、minimap.png 与 minimap_px 共用 _minimap_xy，不额外缩放或下移。",
@@ -6494,7 +6522,10 @@ def c_map_pathdata(mid: str, cls: bool = False, out: str = "") -> dict:
         },
         "fullmap": {**im_size, "minx": minx, "miny": miny, "s": s,
                     "file": "fullmap.png" if full_png else None},
-        "minimap": ({"file": "minimap.png", **(mm_size or {}),
+        "minimap": ({"file": "minimap.png",
+                     "mask_file": ("minimap_mask.png"
+                                   if mm_mask_file is not None else None),
+                     **(mm_size or {}),
                      "src": mm.get("src"), "center_x": mcx, "center_y": mcy,
                      "mag": mm.get("mag"), "scale": msc, "sx": msx, "sy": msy,
                      "marker_top_offset_px": mm.get("marker_top_offset_px", 0),
@@ -6519,6 +6550,7 @@ def c_map_pathdata(mid: str, cls: bool = False, out: str = "") -> dict:
             "source": source,
             "url": url_of("fullmap.png"),
             "minimap_url": url_of("minimap.png"),
+            "mask_url": url_of("minimap_mask.png"),
             "json_url": url_of("annotations.json"),
             "fullmap": im_size, "files": sorted(files.keys()), "counts": counts}
 
@@ -6539,9 +6571,9 @@ def _pathdata_run_all(cls: bool) -> None:
     """后台把当前数据源所有地图的寻路数据包逐张导出到对应分库。"""
     try:
         maps = _pathdata_map_ids(cls)
-        _pdjob.update(running=True, error="", done=0, total=len(maps),
-                      stage="导出全部寻路数据（怀旧服）" if cls else "导出全部寻路数据（现代库）",
-                      failed=0, last_error="", source="cls" if cls else "mod")
+        _pdjob.update(total=len(maps),
+                      stage=("导出全部寻路数据（怀旧服）" if cls
+                             else "导出全部寻路数据（现代库）"))
         for mid in maps:
             try:
                 c_map_pathdata(mid, cls=cls)
@@ -6562,7 +6594,11 @@ def c_pathdata_export_all(body: dict) -> dict:
     with _pdlock:
         if _pdjob["running"]:
             raise CliError("上一轮全量寻路数据还在导出中", 1)
-    _pdjob["source"] = "cls" if cls else "mod"
+    # 先同步把任务置为运行中，前端启动后立刻轮询才不会把“还没拿到总数”
+    # 误判成“导出完成 0 张”。
+    _pdjob.update(running=True, error="", done=0, total=0,
+                  stage="准备地图列表…", failed=0, last_error="",
+                  source="cls" if cls else "mod")
     threading.Thread(target=_pathdata_run_all, args=(cls,), daemon=True).start()
     return {"started": True}
 
@@ -8909,10 +8945,10 @@ def build_parser() -> argparse.ArgumentParser:
     _j(p); p.set_defaults(fn=cmd_map_minimap)
 
     p = sub.add_parser("map-pathdata",
-                       help="导出寻路数据包（真实 NPC/传送门大地图 + 带标记小地图 + 地形/绳梯/传送门/NPC 标注）",
+                       help="导出寻路数据包（真实 NPC/传送门大地图 + 带标记小地图/遮罩 + 地形/绳梯/传送门/NPC 标注）",
                        epilog="→ .exports/pathdata/mod|cls/<id>/：fullmap.png（透明底整图 1:1，"
                               "含真实 NPC 立绘/传送门素材）/ minimap.png（小地图含同款标记）/\n"
-                              "annotations.json。\n"
+                              "minimap_mask.png（白=静态地形）/ annotations.json。\n"
                               "annotations.json 里每类标注同时给 world / fullmap_px / "
                               "minimap_px 三套坐标\n"
                               "+ 换算公式；foothold 带 id/prev/next/layer 拓扑，供游戏内识别地形\n"
