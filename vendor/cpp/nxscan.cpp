@@ -51,7 +51,7 @@ int main(int argc, char ** argv) {
     // the file). Falls back to the classic set below.
     {
         nl::node f = nl::nx::add_file(alias + ".nx");
-        if (f) root = f[alias.c_str()];
+        if (f) root = f[alias.c_str()] ? f[alias.c_str()] : f;
     }
     if (!root) {
         // Fall back to the classic set (load_all resolves "Effect" -> Effect.nx).
@@ -73,7 +73,7 @@ int main(int argc, char ** argv) {
     while (start < p.size()) {
         size_t slash = p.find('/', start);
         std::string seg = p.substr(start, slash == std::string::npos ? std::string::npos : slash - start);
-        if (!seg.empty()) root = root[seg];
+        if (!seg.empty() && seg != ".") root = root[seg];
         if (slash == std::string::npos) break;
         start = slash + 1;
     }
@@ -82,3 +82,5 @@ int main(int argc, char ** argv) {
     dump(root, std::string(argv[1]) + "/" + p, 0, maxdepth);
     return 0;
 }
+
+

@@ -97,7 +97,7 @@ if not WEBUI.exists() and getattr(sys, "frozen", False):   # 举例：exe 单独
 STATE = ROOT / "workspace.json"                # 记住上次选的工作区
 CN_NX = CACHE / "cn"                           # 国服官方数据转换出的 .nx（写安装目录没权限）
 
-TOOLS = ("NoLifeWzToNx", "nxmap", "nxmob", "nxnpc", "nxscan", "nxchar")
+TOOLS = ("NoLifeWzToNx", "nxmap", "nxmob", "nxnpc", "nxscan", "nxchar", "nxpet")
 
 
 class CliError(Exception):
@@ -147,7 +147,7 @@ def tools_ok() -> bool:
 
 def _need_tools() -> None:
     if not tools_ok():
-        raise CliError("bin\\ 里缺原生工具（NoLifeWzToNx/nxmap/nxmob/nxnpc/nxscan/nxchar）—— "
+        raise CliError("bin\\ 里缺原生工具（NoLifeWzToNx/nxmap/nxmob/nxnpc/nxscan/nxchar/nxpet）—— "
                        "在项目目录跑一次 scripts\\build.bat，它会把缺的编出来", 1)
 
 
@@ -524,6 +524,7 @@ def c_workspace(path: str) -> dict:
         npc_nx = CN_NX / "Npc.nx"
         char_nx = CN_NX / "Character.nx"
         skill_nx = CN_NX / "Skill.nx"
+        pet_nx = CN_NX / "Pet.nx"
 
         def gb(f: Path) -> float:
             return round(f.stat().st_size / 1073741824, 1) if f.exists() else 0
@@ -540,6 +541,8 @@ def c_workspace(path: str) -> dict:
                        "char_nx": char_nx.exists(),
                        "char_nx_gb": gb(char_nx),
                        "skill_nx": skill_nx.exists(),
+                       "pet_nx": pet_nx.exists(),
+                       "pet_nx_mb": round(pet_nx.stat().st_size / 1048576) if pet_nx.exists() else 0,
                        "skill_nx_gb": gb(skill_nx)},
                 # 怀旧服小地图库状态（工作区= mxdclassic / 安装根时能定位 Unity 数据包）
                 "cls": _cls_state(),
@@ -595,7 +598,7 @@ def c_convert(names: list[str], force: bool, log) -> dict:
     工作区是国服官方数据源时忽略 names，直接做国服全量转换（Map.nx + String.nx）。
     """
     if _cn_mode() is not None:
-        default = ["String.nx", "Map.nx", "Mob.nx", "Npc.nx", "Character.nx", "Skill.nx"]
+        default = ["String.nx", "Map.nx", "Mob.nx", "Npc.nx", "Character.nx", "Skill.nx", "Pet.nx"]
         only = [n for n in names if n] or default
         return c_convert_cn(log, only)
     ws = _need_ws()
@@ -728,10 +731,12 @@ def c_convert_cn(log, only: list[str] | None = None, prog=None) -> dict:
     npc_nx = CN_NX / "Npc.nx"
     char_nx = CN_NX / "Character.nx"
     skill_nx = CN_NX / "Skill.nx"
+    pet_nx = CN_NX / "Pet.nx"
     todo = []
     for name, path in (("String.nx", str_nx), ("Map.nx", map_nx), ("Mob.nx", mob_nx),
                        ("Npc.nx", npc_nx),
-                       ("Character.nx", char_nx), ("Skill.nx", skill_nx)):
+                       ("Character.nx", char_nx), ("Skill.nx", skill_nx),
+                       ("Pet.nx", pet_nx)):
         if only and name not in only:
             continue
         if not path.exists():
@@ -743,7 +748,7 @@ def c_convert_cn(log, only: list[str] | None = None, prog=None) -> dict:
     # 单项内部进度：wz2nx 不打百分比，用"产物已写大小 / 该项预估大小"估一个，
     # 估算不必精确（目的只是让进度条在几十分钟里持续动起来）
     EST_MB = {"String.nx": 35, "Map.nx": 21267, "Mob.nx": 8100, "Npc.nx": 6700,
-              "Character.nx": 1900, "Skill.nx": 15000}
+              "Character.nx": 1900, "Skill.nx": 15000, "Pet.nx": 200}
     cur = {"name": ""}
 
     def _start(name: str) -> None:
@@ -827,8 +832,15 @@ def c_convert_cn(log, only: list[str] | None = None, prog=None) -> dict:
         log("  Skill.nx 全量转换（约 15 GB 位图，30 分钟上下）…")
         _cn_wz2nx(work, "Skill/_Canvas/_Canvas_000.wz", str(skill_nx), m, "", None, log,
                   sub=_sub, timeout=7200)
+    if "Pet.nx" in todo:
+        _start("Pet.nx")
+        # 宠物：结构卷 Item/Pet/Pet_000.wz 的每个帧是 1x1 占位，真实位图在
+        # Item/Pet/_Canvas/_Canvas_000.wz，帧上的 _outlink 指过去。位图卷挂到
+        # "_Canvas"，nxpet 据此把占位帧解析成真正 PNG（含 icon 与全部动作）。
+        m = [("_Canvas", "Item/Pet/_Canvas/_Canvas_000.wz")]
+        _cn_wz2nx(work, "Item/Pet/Pet_000.wz", str(pet_nx), m, "", None, log,
+                  sub=_sub)
     return {"started": True, "total": len(todo), "done": len(todo)}
-
 
 def c_job() -> dict:
     with _lock:
@@ -3332,7 +3344,11 @@ def _mob_anim_frames(ws: Path, kind_id: str) -> dict:
     anims: dict[str, list] = {}
     man = outdir / "manifest.csv"
     if man.exists():
-        for f in list(csv.reader(man.read_text(encoding="utf-8-sig").splitlines()))[1:]:
+        try:
+            man_text = man.read_text(encoding="utf-8-sig")
+        except UnicodeDecodeError:      # 个别历史 manifest 带 GBK 字节：宽松解码
+            man_text = man.read_bytes().decode("utf-8", errors="replace")
+        for f in list(csv.reader(man_text.splitlines()))[1:]:
             if len(f) < 10 or f[4] not in by_name:
                 continue
             try:
@@ -3571,6 +3587,340 @@ def c_mob_export(raw: str, preview: bool = False) -> dict:
             "png_paths": [str(p) for p in good],
             "frames": _read_manifest(outdir, root, prefix, pngs),
             "preview": preview, "link": link_info}
+
+
+def _pet_nx() -> Path:
+    nx = _nx_dir() / "Pet.nx"
+    if not nx.is_file():
+        raise CliError("缺少 Pet.nx：先运行 wztool convert Pet.nx"
+                       "（国服数据源会自动从 Item/Pet 转换）", 1)
+    return nx
+
+
+def c_pet_list() -> dict:
+    """列出全部宠物（id / 名字 / 动画数 / 帧数），数据来自 Pet.nx。"""
+    _pet_nx()
+    text = _run(["nxpet", "list"], _nx_dir(), timeout=600)
+    rows = []
+    for r in csv.DictReader(io.StringIO(text)):
+        try:
+            rows.append({"id": r["id"], "name": r["name"],
+                         "anims": int(r["anims"]), "frames": int(r["frames"])})
+        except (KeyError, TypeError, ValueError):
+            continue
+    return {"count": len(rows), "pets": rows}
+
+
+def c_pet_export(only: str = "", icons_only: bool = False, no_icons: bool = False,
+                 stand_only: bool = False, first_frame: bool = False,
+                 flat: bool = False, named: bool = True) -> dict:
+    """导出宠物图：默认全部宠物、全部动作和图标 → .exports/pets/。
+
+    only 给定时只导出一只到 .exports/pets/<id>/，其余参数用于缩小范围。
+    manifest.csv 列: id,name,anim,frame,file,w,h,ox,oy,delay。
+    """
+    _pet_nx()
+    only = str(only or "").strip()
+    if only and not re.fullmatch(r"\d+", only):
+        raise CliError("宠物 id 不合法（应为数字）", 2)
+    outdir = EXPORTS / "pets" / only if only else EXPORTS / "pets"
+    if outdir.exists():
+        drop_dir(outdir)
+    outdir.parent.mkdir(parents=True, exist_ok=True)
+    args = ["nxpet", "export", str(outdir)]
+    if only:
+        args += ["--only", only]
+    if icons_only:
+        args += ["--icons-only"]
+    if no_icons:
+        args += ["--no-icons"]
+    if stand_only:
+        args += ["--stand-only"]
+    if first_frame:
+        args += ["--first-frame"]
+    if flat:
+        args += ["--flat"]
+    if named:
+        args += ["--named"]
+    log = _run(args, _nx_dir(), timeout=21600)
+    pngs = sorted(outdir.rglob("*.png"))
+    if not pngs:
+        raise CliError("没有导出任何宠物图（Pet.nx 可能未转换或损坏）", 1)
+    prefix = "/exports/"
+    return {"dir": str(outdir), "count": len(pngs),
+            "pngs": [prefix + p.relative_to(EXPORTS).as_posix() for p in pngs[:400]],
+            "frames": _read_pet_manifest(outdir, EXPORTS, prefix, pngs) if only else [],
+            "log_tail": log.strip().splitlines()[-4:]}
+
+def _read_pet_manifest(outdir: Path, root: Path, url_prefix: str,
+                       pngs: list[Path]) -> list[dict]:
+    """解析宠物 manifest；info/icon* 的 frame 是名称，其他动作是数字。"""
+    man = outdir / "manifest.csv"
+    if not man.exists():
+        return []
+    try:
+        man_text = man.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError:
+        man_text = man.read_bytes().decode("utf-8", errors="replace")
+    by_name = {p.name: p for p in pngs}
+    out: list[dict] = []
+    for f in csv.reader(man_text.splitlines()):
+        if len(f) < 10 or f[0] == "id":
+            continue
+        p = by_name.get(f[4])
+        if p is None:
+            continue
+        try:
+            w, h, ox, oy, delay = (int(x) for x in f[5:10])
+        except ValueError:
+            continue
+        frame = int(f[3]) if f[3].isdigit() else f[3]
+        out.append({"file": f[4], "path": str(p),
+                    "url": url_prefix + p.relative_to(root).as_posix(),
+                    "anim": f[2], "frame": frame,
+                    "w": w, "h": h, "ox": ox, "oy": oy, "delay": delay})
+    return out
+
+def c_pet_frames(only: str) -> dict:
+    """只读已导出的宠物帧，供 WebUI 预览。
+
+    支持整库导出 .exports/pets/<id>_<name>/ 和单只导出
+    .exports/pets/<id>/ 两种目录结构。不会重新导出或删除任何文件。
+    """
+    only = str(only or "").strip()
+    if not re.fullmatch(r"\d+", only):
+        raise CliError("宠物 id 不合法（应为数字）", 2)
+
+    pets_dir = EXPORTS / "pets"
+    full_manifest = pets_dir / "manifest.csv"
+    single_manifest = pets_dir / only / "manifest.csv"
+    manifests: list[Path] = [m for m in (full_manifest, single_manifest) if m.is_file()]
+
+    def read_rows(man: Path) -> list[list[str]]:
+        try:
+            text = man.read_text(encoding="utf-8-sig")
+        except UnicodeDecodeError:
+            text = man.read_bytes().decode("utf-8", errors="replace")
+        return [r for r in csv.reader(text.splitlines())
+                if len(r) >= 10 and r[0] == only]
+
+    rows: list[list[str]] = []
+    manifest_used: Path | None = None
+    # 整库清单优先：若全库目录和旧的单只目录同时存在，预览只取全库那一份。
+    if full_manifest in manifests:
+        rows = read_rows(full_manifest)
+        if rows:
+            manifest_used = full_manifest
+    if not rows and single_manifest in manifests:
+        rows = read_rows(single_manifest)
+        if rows:
+            manifest_used = single_manifest
+    if not rows or manifest_used is None:
+        raise CliError("该宠物尚未导出。请先点「导出选中」或「导出全部宠物」。", 1)
+
+    name = rows[0][1] or ""
+    bases: list[Path] = []
+    if manifest_used == full_manifest:
+        try:
+            bases.extend(d for d in sorted(pets_dir.iterdir())
+                         if d.is_dir() and d.name.startswith(only + "_"))
+        except OSError:
+            pass
+    else:
+        single_root = pets_dir / only
+        bases.append(single_root)
+        try:
+            bases.extend(d for d in sorted(single_root.iterdir())
+                         if d.is_dir() and d.name.startswith(only + "_"))
+        except OSError:
+            pass
+
+    # 小范围建立 basename 索引，最多只扫描一只宠物的目录。
+    by_name: dict[str, Path] = {}
+    for base in bases:
+        if not base.is_dir():
+            continue
+        try:
+            for png in base.rglob("*.png"):
+                by_name.setdefault(png.name, png)
+        except OSError:
+            continue
+
+    frames: list[dict] = []
+    for f in rows:
+        raw_file = f[4].replace("\\", "/")
+        png: Path | None = None
+        for base in bases:
+            direct = base / raw_file
+            if direct.is_file():
+                png = direct
+                break
+        if png is None:
+            png = by_name.get(Path(raw_file).name)
+        if png is None:
+            continue
+        try:
+            w, h, ox, oy, delay = (int(x) for x in f[5:10])
+        except ValueError:
+            continue
+        try:
+            url = "/exports/" + png.relative_to(EXPORTS).as_posix()
+        except ValueError:
+            continue
+        frame = int(f[3]) if f[3].isdigit() else f[3]
+        frames.append({"file": f[4], "path": str(png), "url": url,
+                       "anim": f[2], "frame": frame,
+                       "w": w, "h": h, "ox": ox, "oy": oy, "delay": delay})
+
+    if not frames:
+        raise CliError("导出清单存在，但 PNG 文件缺失。请重新导出选中宠物。", 1)
+    return {"id": only, "name": name, "count": len(frames), "frames": frames}
+
+
+def _mob_feature_vector(im) -> "np.ndarray | None":
+    from PIL import Image
+    """一张怪物帧算成一个定长特征向量（HOG 形状 + 4×4×4 颜色直方图）。
+
+    这里先做的是“轻量特征库”，不是训练模型：每只怪只需要一张标准帧。
+    特征已经归一化，之后可以直接用余弦相似度做最近邻匹配。
+    """
+    if cv2 is None or np is None:
+        raise CliError("怪物特征导出需要 opencv-python-headless / numpy", 1)
+    if im.width <= 0 or im.height <= 0:
+        return None
+    bbox = im.getbbox()
+    if bbox:
+        im = im.crop(bbox)
+        if im.width <= 0 or im.height <= 0:
+            return None
+    size = 64
+    scale = min(size / im.width, size / im.height)
+    nw, nh = max(1, round(im.width * scale)), max(1, round(im.height * scale))
+    im = im.resize((nw, nh))
+    canvas = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    canvas.alpha_composite(im, ((size - nw) // 2, (size - nh) // 2))
+    arr = np.asarray(canvas)
+    alpha = arr[:, :, 3]
+    bgr = cv2.cvtColor(arr[:, :, :3], cv2.COLOR_RGB2BGR)
+    bgr[alpha < 16] = 0
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    hog = cv2.HOGDescriptor((size, size), (16, 16), (8, 8), (8, 8), 9)
+    shape = hog.compute(gray).reshape(-1).astype(np.float32)
+    mask = (alpha >= 16).astype(np.uint8)
+    color = cv2.calcHist([bgr], [0, 1, 2], mask, [4, 4, 4],
+                         [0, 256, 0, 256, 0, 256]).reshape(-1).astype(np.float32)
+    color_sum = float(color.sum())
+    if color_sum > 0:
+        color /= color_sum
+    vec = np.concatenate([shape, color])
+    norm = float(np.linalg.norm(vec))
+    if norm > 0:
+        vec /= norm
+    return vec.astype(np.float32)
+
+
+def c_mob_features() -> dict:
+    from PIL import Image
+    """全库怪物特征导出：每只怪 × 每个动作 × 全部帧，正向 + 镜像各算一个向量。
+
+    输出 .exports/mob_features/：features.npy + metadata.jsonl + manifest.json。
+    metadata.jsonl 的 index 对应 features.npy 的行号，按行做最近邻即可。
+    """
+    ws = _need_ws()
+    mobs = c_mobs()["mobs"]
+    outdir = EXPORTS / "mob_features"
+    drop_dir(outdir)
+    outdir.mkdir(parents=True, exist_ok=True)
+    rows: list[dict] = []
+    vectors: list[np.ndarray] = []
+    for m in mobs:
+        if not m.get("img_ok"):
+            _feat_progress(m)
+            continue
+        anims = _mob_anim_frames(ws, m["id"])
+        if not anims:
+            continue
+        for action, frs in anims.items():
+            for fi, (path, w, h, ox, oy) in enumerate(frs):
+                try:
+                    im = Image.open(path).convert("RGBA")
+                except Exception:
+                    continue
+                for flip in (False, True):
+                    used = im.transpose(Image.FLIP_LEFT_RIGHT) if flip else im
+                    vec = _mob_feature_vector(used)
+                    if vec is None:
+                        continue
+                    rows.append({
+                        "index": len(vectors),
+                        "mob_id": m["id"],
+                        "raw": m["raw"],
+                        "name": m.get("name") or "",
+                        "action": action,
+                        "frame": fi,
+                        "flip": flip,
+                        "w": w, "h": h, "ox": ox, "oy": oy,
+                        "path": str(path),
+                        "boss": int(m.get("boss") or 0),
+                        "level": int(m.get("level") or 0),
+                        "tier": m.get("tier") or "normal",
+                    })
+                    vectors.append(vec)
+        _feat_progress(m)
+    if not vectors:
+        raise CliError("没有可导出特征的怪物帧（Mob.nx 没转换？）", 1)
+    mat = np.stack(vectors).astype(np.float32)
+    np.save(outdir / "features.npy", mat, allow_pickle=False)
+    with (outdir / "metadata.jsonl").open("w", encoding="utf-8", newline="\n") as fh:
+        for row in rows:
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    (outdir / "manifest.json").write_text(json.dumps({
+        "version": 2,
+        "method": "hog64+colorhist4x4x4",
+        "dim": int(mat.shape[1]),
+        "vectors": int(mat.shape[0]),
+        "mobs": len({r["mob_id"] for r in rows}),
+        "path": str(outdir),
+    }, ensure_ascii=False, indent=1), encoding="utf-8")
+    return {"dir": str(outdir), "dim": int(mat.shape[1]),
+            "vectors": int(mat.shape[0]), "mobs": len({r["mob_id"] for r in rows})}
+
+
+# WebUI 特征导出后台任务：按钮点击立即返回，前端轮询 /api/progress 的 feat 段
+_featjob = {"running": False, "done": 0, "total": 0, "stage": "",
+            "error": "", "result": None}
+_FEAT_LOCK = threading.Lock()
+
+
+def _feat_progress(m: dict) -> None:
+    with _FEAT_LOCK:
+        _featjob["done"] += 1
+        _featjob["stage"] = f"怪物 {m.get('name') or m['id']}"
+
+
+def _feat_run() -> None:
+    try:
+        d = c_mob_features()
+        with _FEAT_LOCK:
+            _featjob["result"] = d
+    except Exception as e:                     # noqa: BLE001
+        with _FEAT_LOCK:
+            _featjob["error"] = str(e)
+    finally:
+        with _FEAT_LOCK:
+            _featjob["running"] = False
+
+
+def c_mob_features_start() -> dict:
+    with _FEAT_LOCK:
+        if _featjob["running"]:
+            return {"started": True, "already": True,
+                    "done": _featjob["done"], "total": _featjob["total"]}
+        mobs = c_mobs()["mobs"]
+        _featjob.update(running=True, done=0, total=len(mobs), stage="",
+                        error="", result=None)
+    threading.Thread(target=_feat_run, daemon=True).start()
+    return {"started": True, "total": len(mobs)}
 
 
 # ---------------------------------------------------------------- 人物素材（角色）
@@ -3850,15 +4200,11 @@ def c_char_render(spec: dict) -> dict:
         return res
 
 
-def _char_render_inner(spec: dict) -> dict:
-    """c_char_render 的实际渲染（sp 已归一化，调用方持有 per-key 锁）。"""
-    from PIL import Image
-    sp = spec
-    data, outdir, key = _char_dump(sp)
+def _char_plans(data: dict, outdir: Path) -> list[tuple]:
+    """把 dump 帧表整理成 [(fr, layers, body), …]——与客户端同一套画层/过滤规则。"""
     frames = data.get("frames") or []
     if not frames:
         raise CliError("这套选装没有可渲染的帧（检查发型/身体 id 是否存在）", 1)
-
     plans = []
     for fr in frames:
         A = fr.get("anchors") or {}
@@ -3887,6 +4233,14 @@ def _char_render_inner(spec: dict) -> dict:
         body = next(((x, y, L) for _, x, y, _, L in layers
                      if L.get("slot") == "body"), None)
         plans.append((fr, layers, body))
+    return plans
+
+
+def _char_render_inner(spec: dict) -> dict:
+    """c_char_render 的实际渲染（sp 已归一化，调用方持有 per-key 锁）。"""
+    from PIL import Image
+    data, outdir, key = _char_dump(spec)
+    plans = _char_plans(data, outdir)
 
     x0 = min(x for _, ls, _b in plans for _, x, _, _, _ in ls)
     y0 = min(y for _, ls, _b in plans for _, _, y, _, _ in ls)
@@ -3950,6 +4304,224 @@ def c_char_export(spec: dict) -> dict:
                                       encoding="utf-8")
     return {"dir": str(outdir), "count": len(files), "files": files,
             "box": res["box"], "spec": sp}
+
+
+def c_char_sheet(spec: dict) -> dict:
+    """这套选装的全部动作帧拼成一张大图（sprite sheet）→ .exports/chars/<slug>/sheet.png。
+
+    布局：每个动作一行，列 = 帧序号（不足的动作留空格）。
+    sheet.json 记录每个格子的动作/帧号/延迟/脚底锚点，游戏引擎按格取帧即可。
+    """
+    from PIL import Image
+    res = c_char_export(spec)
+    frames = c_char_render(spec)["frames"]   # c_char_export 不带逐帧元数据，这里单独取
+    outdir = Path(res["dir"])
+    src = Path(res["dir"])  # same dir; frames already copied in
+    res["frames"] = frames
+    actions: list[str] = []
+    for f in frames:
+        if f["action"] not in actions:
+            actions.append(f["action"])
+    n_cols = max(1, max(sum(1 for f in frames if f["action"] == a)
+                        for a in actions))
+    bw, bh = res["box"][2], res["box"][3]
+    pad = 2
+    cell_w, cell_h = bw + pad, bh + pad
+    sheet = Image.new("RGBA", (cell_w * n_cols, cell_h * len(actions)), (0, 0, 0, 0))
+    cells = []
+    for r, act in enumerate(actions):
+        act_frames = sorted((f for f in frames if f["action"] == act),
+                            key=lambda f: f["frame"])
+        for c, f in enumerate(act_frames):
+            px, py = c * cell_w, r * cell_h
+            with Image.open(src / Path(f["url"]).name) as im:
+                sheet.alpha_composite(im.convert("RGBA"), (px, py))
+            cells.append({"action": act, "frame": f["frame"], "delay": f["delay"],
+                          "x": px, "y": py, "w": f["w"], "h": f["h"],
+                          "ox": f["ox"] + px, "oy": f["oy"] + py,
+                          "row": r, "col": c})
+    sheet.save(outdir / "sheet.png")
+    (outdir / "sheet.json").write_text(json.dumps({
+        "version": 1,
+        "cell": [cell_w, cell_h],
+        "rows": actions,
+        "cols": n_cols,
+        "source_box": res["box"],
+        "cells": cells,
+    }, ensure_ascii=False, indent=1), encoding="utf-8")
+    return {**res, "sheet": str(outdir / "sheet.png"),
+            "sheet_cells": len(cells), "actions": actions}
+
+
+def c_char_parts_sheet(spec: dict) -> dict:
+    """这套选装的身体部件分开导出 → .exports/chars/<slug>-parts/。
+
+    full.png = 合成小人的整版 sheet（参照）；parts/<slot>.png = 按部件合并的
+    近似图（仅预览用）；parts/layers/<slot>_<z>.png = 按 (slot, z) 精确分层的
+    sheet。所有图共用同一套网格（格子 = 全动作公共包围盒，层画在格内绝对
+    位置）；parts.json 的 cells[].order 是每格的真实绘制顺序（key 可重复：
+    同一部件的层会穿插在其他部件上下），按序叠 layers/* 即可复现 full.png。
+    """
+    from PIL import Image
+    sp = _char_spec(spec)
+    data, outdir, key = _char_dump(sp)
+    plans = _char_plans(data, outdir)
+    x0 = min(x for _, ls, _b in plans for _, x, _, _, _ in ls)
+    y0 = min(y for _, ls, _b in plans for _, _, y, _, _ in ls)
+    x1 = max(x + L["w"] for _, ls, _b in plans for _, x, _, _, L in ls)
+    y1 = max(y + L["h"] for _, ls, _b in plans for _, _, y, _, L in ls)
+    bw, bh = max(1, x1 - x0), max(1, y1 - y0)
+
+    actions: list[str] = []
+    for fr, _ls, _b in plans:
+        if fr["action"] not in actions:
+            actions.append(fr["action"])
+    n_cols = max(1, max(sum(1 for fr, _ls, _b in plans if fr["action"] == a)
+                        for a in actions))
+
+    slug = "s%d_%s_%s_%s_%s" % (sp["skin"], sp["hair"] or "nohair",
+                                sp["face"] or "noface", sp["coat"] or "noco",
+                                sp["pants"] or "nopants")
+    out = EXPORTS / "chars" / (re.sub(r"[^0-9A-Za-z_]+", "_", slug) + "-parts")
+    if out.exists():
+        drop_dir(out)
+    (out / "parts").mkdir(parents=True, exist_ok=True)
+
+    slots: list[str] = []
+    keys: list[str] = []
+    def lkey(L: dict) -> str:
+        return f"{L.get('slot')}_{L.get('z') or 'base'}"
+    for _fr, ls, _b in plans:
+        for _rank, _x, _y, _png, L in ls:
+            if L.get("slot") and L["slot"] not in slots:
+                slots.append(L["slot"])
+            k = lkey(L)
+            if k not in keys:
+                keys.append(k)
+    # 全局层序 =（层级值，首次出现序）：层级打平的相邻层每帧顺序一致，
+    # 这样按 key 拆出的单层图按序叠回才能逐像素复现 full.png
+    key_rank = {}
+    for _fr, ls, _b in plans:
+        for rank, _x, _y, _png, L in ls:
+            key_rank.setdefault(lkey(L), rank)
+    key_order = {k: i for i, (k, _r) in enumerate(
+        sorted(key_rank.items(), key=lambda kv: (kv[1], keys.index(kv[0]))))}
+    for _fr, ls, _b in plans:
+        ls.sort(key=lambda t: (t[0], key_order[lkey(t[4])]))
+    # 画格子：slot=None 画整人（full），其余只画该 slot 的层
+    def draw_sheet(match, dest: Path) -> None:
+        im = Image.new("RGBA", (bw * n_cols, bh * len(actions)), (0, 0, 0, 0))
+        counters: dict[str, int] = {}
+        for fr, ls, _b in plans:
+            r = actions.index(fr["action"])
+            c = counters.get(fr["action"], 0)
+            counters[fr["action"]] = c + 1
+            for _rank, x, y, png, L in ls:
+                if not match(L):
+                    continue
+                try:
+                    with Image.open(png) as part:
+                        im.alpha_composite(part.convert("RGBA"),
+                                           (x - x0 + c * bw, y - y0 + r * bh))
+                except Exception:                 # noqa: BLE001
+                    continue
+        im.save(dest)
+
+    draw_sheet(lambda L: True, out / "full.png")
+    for s in slots:
+        draw_sheet(lambda L, _s=s: L.get("slot") == _s, out / "parts" / f"{s}.png")
+    (out / "layers").mkdir(exist_ok=True)
+    for k in keys:
+        draw_sheet(lambda L, _k=k: f"{L.get('slot')}_{L.get('z') or 'base'}" == _k,
+                   out / "layers" / (re.sub(r"[^0-9A-Za-z_]+", "_", k) + ".png"))
+
+    # atlas.png：紧凑平铺——每块内每个动作一行、只铺到该动作实际帧数为止；
+    # 块按部件类别分组（full → 逐 (slot, z) 精确层 → 各部件合并预览），
+    # 每格的绝对坐标记在 parts.json 的 atlas.blocks[].cells 里。
+    def block_frames(match):
+        counters: dict[str, int] = {}
+        out_b = []
+        for fr, ls, _b in plans:
+            if not any(match(L) for _r, _x, _y, _p, L in ls):
+                continue
+            c = counters.get(fr["action"], 0)
+            counters[fr["action"]] = c + 1
+            out_b.append((fr, c, [t for t in ls if match(t[4])]))
+        return out_b
+
+    blocks = [("full", out / "full.png", lambda L: True)]
+    for k in keys:
+        blocks.append((f"layer:{k}",
+                       out / "layers" / (re.sub(r"[^0-9A-Za-z_]+", "_", k) + ".png"),
+                       (lambda _k=k: (lambda L: lkey(L) == _k))(k)))
+    for s in slots:
+        blocks.append((f"part:{s}", out / "parts" / f"{s}.png",
+                       (lambda _s=s: (lambda L: L.get("slot") == _s))(s)))
+    block_w = (bw + 2) * n_cols - 2
+    atlas = Image.new("RGBA", (block_w, (bh + 2) * len(blocks)), (0, 0, 0, 0))
+    binfo = []
+    for bi, (name, path, match) in enumerate(blocks):
+        y0 = bi * (bh + 2)
+        cells_b = []
+        for fr, c, layers_b in block_frames(match):
+            r = actions.index(fr["action"])
+            x = c * (bw + 2)
+            y = y0 + r * bh
+            for _rank, px, py, png, L in layers_b:
+                try:
+                    with Image.open(png) as part:
+                        atlas.alpha_composite(part.convert("RGBA"),
+                                              (x + px - x0, y + py - y0))
+                except Exception:                 # noqa: BLE001
+                    continue
+            cells_b.append({"action": fr["action"], "frame": fr["frame"],
+                            "x": x, "y": y})
+        binfo.append({"name": name,
+                      "file": str(path.relative_to(out)),
+                      "y": y0, "cells": cells_b})
+    atlas.save(out / "atlas.png")
+
+    # 叠回顺序：按各部件在非攀爬帧里的层级值（z-rank）取中位数排序。
+    # 爬绳/爬梯动作客户端走另一条分支，顺序不同，parts.json 里不承诺这两个动作。
+    slot_rank: dict[str, list[int]] = {}
+    for fr, ls, _b in plans:
+        if fr["action"] in CHAR_CLIMB:
+            continue
+        for rank, _x, _y, _png, L in ls:
+            if L.get("slot"):
+                slot_rank.setdefault(L["slot"], []).append(rank)
+    order = sorted(slot_rank, key=lambda s: sorted(slot_rank[s])[len(slot_rank[s]) // 2])
+
+    # 每格的真实绘制顺序（按帧记录，slot 可重复出现：如 body 的手臂层在衣服上下各一段）
+    cells = []
+    counters: dict[str, int] = {}
+    for fr, ls, _b in plans:
+        seq = []
+        for _rank, _x, _y, _png, L in ls:
+            s = lkey(L)
+            if s and (not seq or seq[-1] != s):
+                seq.append(s)
+        counters[fr["action"]] = counters.get(fr["action"], 0)
+        cells.append({"action": fr["action"], "frame": fr["frame"],
+                      "row": actions.index(fr["action"]),
+                      "col": counters[fr["action"]],
+                      "order": seq})
+        counters[fr["action"]] += 1
+
+    (out / "parts.json").write_text(json.dumps({
+        "version": 1,
+        "cell": [bw, bh],
+        "rows": actions,
+        "cols": n_cols,
+        "slots": slots,
+        "layer_order": order,
+        "layer_keys": keys,
+        "cells": cells,
+        "atlas": {"file": "atlas.png", "blocks": binfo},
+        "full": str(out / "full.png"),
+    }, ensure_ascii=False, indent=1), encoding="utf-8")
+    return {"dir": str(out), "slots": slots, "actions": actions,
+            "cell": [bw, bh], "cols": n_cols, "rows": len(actions)}
 
 
 # ---------------------------------------------------------------- 技能特效
@@ -8032,7 +8604,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.wfile.write(body)
+        except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+            pass                      # 浏览器中途取消图片请求：连接没了，安静跳过
 
     def _api(self, fn, *a, **kw):
         try:
@@ -8055,7 +8630,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     # POST-only 路由集合：GET 打过来回 405（与旧 FastAPI 行为一致），别的才 404
     _POST_ONLY = {"/api/browse", "/api/pickdir", "/api/scan", "/api/convert", "/api/reconvert",
                   "/api/clsbuild", "/api/clsimgsearch",
-                  "/api/mob/export",
+                  "/api/mob/export", "/api/mob/features",
                   "/api/char/render", "/api/char/export",
                   "/api/map/export", "/api/map/pathdata", "/api/map/imgsearch",
                   "/api/map/pathdata/all",
@@ -8080,6 +8655,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self._api(c_progress)
         elif path == "/api/mobs":
             self._api(c_mobs)
+        elif path == "/api/pets":
+            self._api(c_pet_list)
+        elif path.startswith("/api/pet/frames/"):
+            self._api(c_pet_frames, path.rsplit("/", 1)[-1])
         elif path == "/api/mobmaps":
             self._api(c_mobmaps)
         elif path.startswith("/api/mob/icon/"):
@@ -8215,8 +8794,15 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 self._send_json(400, {"detail": "image 必填（base64 截图）"})
                 return
             self._api(c_cls_imgsearch, str(img))
+        elif path == "/api/pet/export":
+            self._api(c_pet_export, str(b.get("only") or ""),
+                      bool(b.get("icons_only")), bool(b.get("no_icons")),
+                      bool(b.get("stand_only")), bool(b.get("first_frame")),
+                      bool(b.get("flat")), not bool(b.get("unnamed")))
         elif path == "/api/mob/export":
             self._api(c_mob_export, str(b.get("raw") or ""), bool(b.get("preview")))
+        elif path == "/api/mob/features":
+            self._api(c_mob_features_start)
         elif path == "/api/char/render":
             self._api(c_char_render, b)
         elif path == "/api/skill/export":
@@ -8463,6 +9049,9 @@ def c_progress() -> dict:
         "clsmap": {"running": _wzjsjob["running"], "done": _wzjsjob.get("done", 0),
                    "total": _wzjsjob.get("total", 0), "stage": _wzjsjob.get("stage", ""),
                    "error": _wzjsjob["error"], "ready": _wzjs_ready()},
+        "feat": {"running": _featjob["running"], "done": _featjob["done"],
+                 "total": _featjob["total"], "stage": _featjob["stage"],
+                 "error": _featjob["error"], "result": _featjob["result"]},
         "ready": ready,
     }
 
@@ -8704,6 +9293,27 @@ def cmd_mob_export(a) -> int:
     return 0
 
 
+def cmd_pet_list(a) -> int:
+    _out(c_pet_list(), a.json)
+    return 0
+
+
+def cmd_pet_export(a) -> int:
+    d = c_pet_export(only=a.only, icons_only=a.icons_only, no_icons=a.no_icons,
+                     stand_only=a.stand_only, first_frame=a.first_frame,
+                     flat=a.flat, named=not a.unnamed)
+    if a.json:
+        _out(d, True)
+    else:
+        print(f"已导出 {d['count']} 张宠物图 → {d['dir']}")
+    return 0
+
+def cmd_mob_features(a) -> int:
+    d = c_mob_features()
+    _out(d, a.json)
+    return 0
+
+
 def cmd_char_parts(a) -> int:
     _out(c_char_parts(a.cat), a.json)
     return 0
@@ -8713,11 +9323,21 @@ def cmd_char_export(a) -> int:
     spec = {k: getattr(a, k) for k in CHAR_SLOTS if getattr(a, k, None)}
     spec["skin"] = a.skin
     spec["actions"] = [x for x in (a.actions or "stand1,walk1").split(",") if x]
-    d = c_char_export(spec)
+    if a.parts:
+        d = c_char_parts_sheet(spec)
+    elif a.sheet:
+        d = c_char_sheet(spec)
+    else:
+        d = c_char_export(spec)
     if a.json:
         _out(d, True)
     else:
-        print(f"已导出 {d['count']} 帧 → {d['dir']}")
+        if a.parts:
+            print(f"已导出 {len(d['slots'])} 个部件 → {d['dir']}（cell="
+                  f"{d['cell'][0]}x{d['cell'][1]}，{len(d['actions'])} 动作 × {d['cols']} 帧网格）")
+        else:
+            print(f"已导出 {d['count']} 帧 → {d['dir']}"
+                  + (f"（sprite sheet：{d['sheet_cells']} 格 → {d['sheet']}）" if a.sheet else ""))
     return 0
 
 
@@ -8875,6 +9495,10 @@ def build_parser() -> argparse.ArgumentParser:
     for _s in CHAR_SLOTS:
         p.add_argument(f"--{_s}", default="", metavar="ID", help=f"{_s} 素材 id")
     p.add_argument("--actions", default="stand1,walk1", help="逗号分隔的动作名")
+    p.add_argument("--sheet", action="store_true",
+                   help="额外把全部帧拼成一张大图：sheet.png（每动作一行）+ sheet.json（每格坐标/锚点/延迟）")
+    p.add_argument("--parts", action="store_true",
+                   help="身体部件分开导出：parts/<部件>.png（每部件一张 sheet，与 full.png 同网格可逐层叠回）+ parts.json")
     _j(p); p.set_defaults(fn=cmd_char_export)
 
     p = sub.add_parser("mob-frames", help="列出一只怪的动画列表与帧数（stand/move/die1…）")
@@ -8889,10 +9513,33 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--preview", action="store_true", help="只出预览缓存，不进 .exports")
     _j(p); p.set_defaults(fn=cmd_mob_export)
 
+    p = sub.add_parser("pet-list", help="列出全部宠物（id / 名字 / 动作数 / 帧数）")
+    _j(p); p.set_defaults(fn=cmd_pet_list)
+
+    p = sub.add_parser("pet-export",
+                       help="导出全部宠物图（逐帧 PNG + manifest.csv）",
+                       epilog="默认输出 .exports/pets/<id>/；不带 --only 时导出所有宠物。\n"
+                              "manifest.csv 列: id,name,anim,frame,file,w,h,ox,oy,delay。\n"
+                              "全部导出约 12 万张 PNG，可用 --icons-only/--stand-only/--only 缩小范围。")
+    p.add_argument("--only", default="", help="只导出这一只宠物（id）")
+    p.add_argument("--icons-only", action="store_true", help="只导出 info/icon* 图标")
+    p.add_argument("--no-icons", action="store_true", help="跳过 info/icon* 图标")
+    p.add_argument("--stand-only", action="store_true", help="只导出 stand/stand0/stand1/stand2")
+    p.add_argument("--first-frame", action="store_true", help="每个动作只导出第一帧")
+    p.add_argument("--flat", action="store_true", help="不按宠物分目录，全部平铺到输出根目录")
+    p.add_argument("--unnamed", action="store_true", help="目录名只用 id，不加中文名")
+    _j(p); p.set_defaults(fn=cmd_pet_export)
     p = sub.add_parser("mob-icon", help="取一只怪的 stand 帧（路径/尺寸/锚点）",
                        epilog="给刷怪点叠怪、做图鉴头像用；ox/oy=脚底中心锚点。")
     p.add_argument("id", help="怪 id")
     _j(p); p.set_defaults(fn=cmd_mob_icon)
+
+    p = sub.add_parser("mob-features",
+                       help="全库怪物特征导出：每只怪每个动作每帧算特征向量（正向+镜像）",
+                       epilog="输出: .exports/mob_features/（features.npy + metadata.jsonl + manifest.json）。\n"
+                              "metadata.jsonl 的 index 对应 features.npy 的行号，按行做最近邻即可。\n"
+                              "每只怪每个动作每帧一条（正向+镜像各一条），metadata 里 action/frame/flip 区分。")
+    _j(p); p.set_defaults(fn=cmd_mob_features)
 
     p = sub.add_parser("map-export", help="导出一张地图（map.json + 贴图 + 渲染预览图）",
                        epilog="输出: .exports/maps/<id>/（--preview 时进 .cache/map/<id>/）。\n"
@@ -9002,3 +9649,9 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
+
+
+
+

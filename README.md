@@ -2,7 +2,7 @@
 
 把冒险岛的地图 / 怪物 `.wz` 资源**导入 → 转换 → 浏览 → 导出**的工具：
 **CLI 优先**（`wztool`，供 AI / 其他程序直接调用），附带可选 Web 页面。
-做**怪物素材导出**（逐帧动画 + 锚点 manifest）与**地图导出**
+做**怪物 / 宠物素材导出**（逐帧动画 + 锚点 manifest）与**地图导出**
 （map.json / 贴图 / 1366×768 画面窗口 / 小地图 / 截图找图），
 不含训练集、自动打怪之类的功能。
 
@@ -20,6 +20,9 @@ wztool map-export
                                     map.json 含 life（刷怪表）/ foothold / ladderRope / portal；
                                     window.png = 1366×768 导出窗口（--view 选位置）
 wztool map-minimap 101040000        渲染游戏内小地图（miniMap canvas + 标记）→ PNG
+wztool pet-list --json              列出全部宠物（id / 中文名 / 动作数 / 帧数）
+wztool pet-export --only 5000000    导出一只宠物（逐帧 PNG + manifest.csv）
+wztool pet-export                   导出全部宠物到 .exports\pets\
 ```
 
 ## 首次使用
@@ -59,6 +62,9 @@ wztool map-export 000050000 --mobs      # 导出地图并把怪物画进预览�
 wztool map-export 000050000 --no-bg     # 不画背景（天幕/云/山全跳过，PNG 透明），
                                         # 只出地形+建筑+物件 → preview_nobg.png
 wztool map-minimap 101040000            # 游戏内小地图（canvas+传送门/刷怪点标记）→ PNG
+wztool pet-list --json                  # 全部宠物（id / 名字 / 动作数 / 帧数）
+wztool pet-export --only 5000000        # 只导出一只宠物 → .exports\pets\<id>\
+wztool pet-export                       # 导出全部宠物 → .exports\pets\
 
 # 3) Web 页面（可选，人看；页面只是 CLI 的可视化壳）
 wztool web            # → http://127.0.0.1:8000  自动开浏览器
@@ -67,12 +73,34 @@ wztool web            # → http://127.0.0.1:8000  自动开浏览器
 CLI 与 Web 共用同一套导出逻辑；所有子命令支持 `--json`，
 退出码 0/1/2（成功 / 业务错误 / 参数错误），方便程序判定。
 
+## 宠物素材导出
+
+国服客户端的宠物素材拆在 `Item/Pet/Pet_000.wz`（结构帧）和
+`Item/Pet/_Canvas/_Canvas_000.wz`（真实位图）里。转换时会自动合成
+`.cache\cn\Pet.nx`，导出器按帧上的 `_outlink` 取回位图并按 `origin` 合成 PNG。
+
+```powershell
+wztool pet-list --json                  # 1117 只宠物、20720 个动作、125147 个逻辑帧
+wztool pet-export --only 5000000        # 只导出褐色小猫
+wztool pet-export --stand-only          # 只导出站立动作，缩小体积
+wztool pet-export --no-icons            # 跳过 info/icon* 图标
+wztool pet-export                       # 全量导出
+```
+
+默认输出 `.exports\pets\<id>_<名字>\<动作>_<帧>.png`。
+全量导出的清单在 `.exports\pets\manifest.csv`；单只导出的清单在 `.exports\pets\<id>\manifest.csv`。
+清单列为 `id,name,anim,frame,file,w,h,ox,oy,delay`，其中 `ox/oy` 是锚点。
+可用 `--icons-only`、`--first-frame`、`--flat`、`--unnamed` 控制输出形态。
+当前国服数据实际写出 100036 张可解析位图。
+
+WebUI 的「🐾 宠物素材」页签提供列表、搜索、单只导出和全量导出。
+
 ## 说明
 
 - **不上传文件**：wz 动辄几百 MB，WebUI 只选本地目录路径，转换 / 导出全部在本机跑。
 - **工作区约定**：所有原生工具按「当前目录 + 裸文件名」找 `Map.nx` / `Mob.nx`，
   所以转换和导出都以你选的目录为工作目录；`.nx` 永远生成在 `.wz` 旁边。
-- **常见顺序**：`Map.wz` 必需；想把怪物画进画面/图鉴，再转 `Mob.wz`；
+- **常见顺序**：`Map.wz` 必需；想把怪物画进画面/图鉴，再转 `Mob.wz`；想导出宠物素材，再转 `Pet.nx`（国服数据源自动从 `Item/Pet` 转换）；
   想在大地图上显示 NPC 立绘，再转 `Npc.wz`；
   想要怪物、地图名字显示出来，顺带转 `String.wz`（nxmob / 页面都会用它）。
 - **缓存**：预览产物放 `.cache\`（可随时清：`wztool clear-cache` 或

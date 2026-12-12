@@ -1,0 +1,140 @@
+{
+  "schema": "codeart2d.codeart_meta.v1",
+  "art_source": "code",
+  "placeholder": false,
+  "disclosure": "code-drawn, no image model",
+  "generator": "render_pixelspec.py",
+  "spec_sha256": "ce6bc728e502e616baec0d82a7fcb98a599ee2382f73e086e6c34b70dc20f9b6",
+  "renderer": {
+    "name": "codeart_core.render_pixelspec",
+    "version": "1.1"
+  },
+  "palette": {
+    "colors": {
+      "k": "#2b2333",
+      "s": "#f7c9a2",
+      "d": "#e0a377",
+      "e": "#35294d",
+      "w": "#ffffff",
+      "m": "#c26a5c",
+      "t": "#5fa8d3",
+      "T": "#3f7fae",
+      "p": "#5a6272",
+      "P": "#3e4453"
+    },
+    "variants": {}
+  },
+  "outputs": [
+    {
+      "path": "base/frames/chibi-base.png",
+      "sha256": "b7469a5a7a876f1e63722b0dc1ba242fb0c662a9b4bfb6eb940f67e6d4011e11",
+      "bytes": 506
+    },
+    {
+      "path": "preview-x8.png",
+      "sha256": "749d8d146029d89f976e0ebbc9fb4de738b36f87300064d91549b78fe9aaabb5",
+      "bytes": 1710
+    }
+  ],
+  "qa": {
+    "status": "pass",
+    "method": "render_pixelspec.py: every published frame PNG is read back and measured with codeart_core.qa_pixels against the resolved palette of its variant (alpha census, exact palette lookup and, with an outline, 4-neighbour outline gaps and L-corners); each check is the worst frame against its gate in codeart_core.QA_PIXEL_GATES",
+    "notProven": [
+      "Readability, silhouette and appeal at game scale; check them on a review sheet (pixel_qa.py --review).",
+      "Motion, timing and spacing between frames; numbers do not judge animation quality.",
+      "That the art matches the brief and the intent of the spec."
+    ],
+    "checks": [
+      {
+        "id": "partial_alpha",
+        "status": "pass",
+        "value": 0,
+        "threshold": 0
+      },
+      {
+        "id": "off_palette",
+        "status": "pass",
+        "value": 0,
+        "threshold": 0
+      },
+      {
+        "id": "outline_gaps",
+        "status": "pass",
+        "value": 0,
+        "threshold": 0
+      },
+      {
+        "id": "l_corners",
+        "status": "pass",
+        "value": 6,
+        "threshold": 10
+      }
+    ],
+    "inputs": [
+      {
+        "path": "../../sprite-output/chibi-base.pixelspec.json",
+        "sha256": "ce6bc728e502e616baec0d82a7fcb98a599ee2382f73e086e6c34b70dc20f9b6",
+        "bytes": 3261
+      }
+    ],
+    "outputs": [
+      {
+        "path": "base/frames/chibi-base.png",
+        "sha256": "b7469a5a7a876f1e63722b0dc1ba242fb0c662a9b4bfb6eb940f67e6d4011e11",
+        "bytes": 506
+      }
+    ],
+    "tool": {
+      "name": "render_pixelspec.py",
+      "version": "0.6.0"
+    },
+    "frames": [
+      {
+        "file": "base/frames/chibi-base.png",
+        "variant": "base",
+        "frame": "chibi-base",
+        "visible": 1136,
+        "partial_alpha": 0,
+        "off_palette": 0,
+        "colors": 10,
+        "orphans": 11,
+        "l_corners": 6,
+        "outline_gaps": 0,
+        "bbox": [
+          7,
+          1,
+          36,
+          50
+        ]
+      }
+    ]
+  },
+  "pixelspec": {
+    "name": "chibi-base",
+    "schema": "codeart2d.pixelspec.v1",
+    "canvas": [
+      44,
+      52
+    ],
+    "anchor_px": [
+      22,
+      49
+    ],
+    "outline": "solid",
+    "variants": {
+      "base": "base"
+    },
+    "frames": [
+      {
+        "index": null,
+        "name": null,
+        "file": "frames/chibi-base.png"
+      }
+    ],
+    "preview": {
+      "file": "preview-x8.png",
+      "scale": 8,
+      "layout": "rows are variants, columns are distinct frames"
+    }
+  }
+}

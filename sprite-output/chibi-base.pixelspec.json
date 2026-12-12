@@ -1,0 +1,91 @@
+{
+ "schema": "codeart2d.pixelspec.v1",
+ "name": "chibi-base",
+ "canvas": [
+  44,
+  52
+ ],
+ "anchor_px": [
+  22,
+  48
+ ],
+ "palette": {
+  "k": "#2b2333",
+  "s": "#f7c9a2",
+  "d": "#e0a377",
+  "e": "#35294d",
+  "w": "#ffffff",
+  "m": "#c26a5c",
+  "t": "#5fa8d3",
+  "T": "#3f7fae",
+  "p": "#5a6272",
+  "P": "#3e4453"
+ },
+ "outline": {
+  "mode": "solid",
+  "color": "k"
+ },
+ "layers": [
+  {
+   "name": "figure",
+   "origin": [
+    0,
+    0
+   ],
+   "rows": [
+    "............................................",
+    "............................................",
+    "..............ssssssssssssssss..............",
+    "............ssssssssssssssssssss............",
+    "...........ssssssssssssssssssssss...........",
+    "...........ssssssssssssssssssssdd...........",
+    "...........ssssssssssssssssssssdd...........",
+    "...........ssssssssssssssssssssdd...........",
+    "...........sssseeessssseeesssssdd...........",
+    "...........sssweeeesssweeeessssdd...........",
+    "...........ssseeeeessseeeeessssdd...........",
+    "...........ssseeeeessseeeeessssdd...........",
+    "..........ssssseeessssseeesssssdd...........",
+    "..........sssssssssssssssssssssdd...........",
+    "..........dssssssssssssssssssssdd...........",
+    "...........ssssssssssssssssssssdd...........",
+    "...........ssssssssssssssssssssdd...........",
+    "...........sssssssssmmmssssssssdd...........",
+    "...........ssssssssssssssssssssdd...........",
+    "...........ssssssssssssssssssssdd...........",
+    "............sssssssssssssssssssdd...........",
+    "..............dddddddddddddddd..............",
+    "...................sssssss..................",
+    "...................sssdddd..................",
+    "..........ttt...ttttttttttttt...ttt.........",
+    "..........ttt..ttttttttttttttt..ttt.........",
+    "..........ttt.tttttttttttttttTT.ttt.........",
+    "..........sss.tttttttttttttttTT.sss.........",
+    "..........sss.tttttttttttttttTT.sss.........",
+    "..........sss.tttttttttttttttTT.sss.........",
+    "..........sss.tttttttttttttttTT.sss.........",
+    "..........sss.tttttttttttttttTT.sss.........",
+    "..........sss.TTTTTTTTTTTTTTTTT.sss.........",
+    "..........ddd..PPPPPPPPPPPPPPP..ddd.........",
+    "...............pppppppppppppPP..............",
+    "...............pppppppppppppPP..............",
+    "...............pppppppppppppPP..............",
+    "...............ppppppp..ppppPP..............",
+    "................ssssd....ssssd..............",
+    "................ssssd....ssssd..............",
+    "................ssssd....ssssd..............",
+    "................ssssd....ssssd..............",
+    "................ssssd....ssssd..............",
+    "................ssssd....ssssd..............",
+    "................ssssd....ssssd..............",
+    "................ssssd....ssssd..............",
+    "................ssssss..sssssss.............",
+    ".................dddd....dddd...............",
+    "............................................",
+    "............................................",
+    "............................................",
+    "............................................"
+   ]
+  }
+ ]
+}

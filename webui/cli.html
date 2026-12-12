@@ -193,6 +193,8 @@
   .zoombar button.on { background: var(--acc); color: #04121b; border-color: var(--acc); }
   .pchip { text-align: left; }
   .pchip.on { background: var(--acc); color: #04121b; border-color: var(--acc); }
+  .petfcell.on { border-color: var(--acc); background: #102a27; }
+  .petmeta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
   .muted { color: var(--mut); font-size: 12.5px; }
   .pill { display: inline-block; background: #21262d; border: 1px solid var(--line);
           border-radius: 999px; padding: 1px 10px; font-size: 12px; margin: 2px 4px 2px 0; }
@@ -691,6 +693,7 @@
       <div class="seg" id="mainseg">
         <button class="on" data-m="map" title="地图：按 id/名字浏览，预览 1366×768 客户端画面，导出 map.json + 贴图 + 渲染图">🗺 地图</button>
         <button data-m="mob" title="怪物素材：按 id/名字浏览全部怪物，看每个动作的逐帧动画，导出逐帧 PNG（带锚点 manifest）">👾 怪物素材</button>
+        <button data-m="pet" title="宠物素材：按 id/名字浏览全部宠物，导出单只或全库逐帧 PNG（带锚点 manifest）">🐾 宠物素材</button>
         <button data-m="drop" title="掉落图鉴：全部道具/装备图标 + 哪些怪会掉它（掉落表来自服务端数据）——挂机识别掉落物、防误判用">💎 掉落图鉴</button>
         <button data-m="char" title="人物素材：肤色/发型/脸/帽子/衣服/武器随便配，实时合成动画并导出逐帧 PNG">🧑 人物素材</button>
         <button data-m="skill" title="技能特效：按职业浏览全部技能，播放每个技能的施放/弹道/命中/全屏特效，导出逐帧 PNG">✨ 技能特效</button>
@@ -745,6 +748,9 @@
         <input type="text" id="md-q" placeholder="搜索 id 或名字 …" />
         <span class="muted" id="md-count"></span>
         <span style="flex:1"></span>
+        <button class="mini" id="md-features"
+                title="全库怪物特征导出：每只怪每个动作每帧算特征向量（正向+镜像）→ .exports/mob_features/（features.npy + metadata.jsonl）">🧠 导出怪物特征数据</button>
+        <span class="muted" id="md-feat-out"></span>
         <button class="primary mini" id="md-export" disabled
                 title="把这只怪的全部动作帧逐帧导出成 PNG + manifest.csv（锚点/延迟）→ .exports/mobs/&lt;id&gt;/">⬇ 导出到 .exports</button>
       </div>
@@ -754,6 +760,27 @@
       </div>
     </div>
 
+    <!-- 宠物素材：全部宠物逐帧导出 -->
+    <div class="pane" id="petdex" hidden>
+      <div class="md-bar">
+        <input type="text" id="pet-q" placeholder="搜索宠物 id 或名字 …" />
+        <span class="muted" id="pet-count"></span>
+        <span style="flex:1"></span>
+        <button class="primary mini" id="pet-export-all"
+                title="导出全部宠物（约 12 万张 PNG + manifest.csv）→ .exports/pets/">⬇ 导出全部宠物</button>
+        <button class="mini" id="pet-export-one" disabled
+                title="只导出选中的宠物 → .exports/pets/<id>/（含 PNG 与 manifest.csv）">⬇ 导出选中</button>
+        <span class="muted" id="pet-out"></span>
+      </div>
+      <div class="md-body">
+        <div class="md-list" id="pet-list"></div>
+        <div class="md-detail" id="pet-detail">
+          <span class="muted">左侧选一只宠物，或从右边直接导出全库。<br><br>
+          导出内容：每个动作的逐帧 PNG、图标、manifest.csv（id / 名字 / 动作 / 帧 / 宽高 / 锚点 / 延迟）。<br>
+          输出目录：<span class="pill">.exports/pets/</span></span>
+        </div>
+      </div>
+    </div>
     <!-- 掉落图鉴：图标网格 + 出处怪物 -->
     <div class="pane" id="dropdex" hidden>
       <div class="md-bar">
@@ -1909,12 +1936,15 @@ async function scan() {
         <tr><td>Skill.nx（技能特效，${cn.skill_nx ? cn.skill_nx_gb + " GB" : "约 15 GB"}）</td>
             <td>${cn.skill_nx ? '<span class="ok">已转换</span>' : '<span class="miss">未转换</span>'}</td>
             <td></td></tr>
+        <tr><td>Pet.nx（宠物素材，${cn.pet_nx ? cn.pet_nx_mb + " MB" : "约 200 MB"}）</td>
+            <td>${cn.pet_nx ? '<span class="ok">已转换</span>' : '<span class="miss">未转换</span>'}</td>
+            <td></td></tr>
         <tr><td>清除全部数据（转换产物 + 小地图库 + 怀旧服库；.exports 导出成品不动）</td>
             <td></td>
             <td style="text-align:right"><button class="mini" id="wipe-go"
                 title="把 .cache 彻底删干净（数据量大时要几分钟）——之后点「⬇ 转换缺失数据」重转">🗑 清除</button></td></tr>
         </table>
-        <div class="muted" style="margin-top:6px">缺数据时点右上角「⬇ 转换缺失数据」，缺的 nx 一次转上、怀旧服小地图库和伤害数字库也自动建，进度条实时显示。地图 / 找图 / 怪物素材 / 人物素材 / 技能特效 / 伤害数字页签均已支持（官方把怪物数值打包在加密包里，等级/血量显示为 0）。</div>`;
+        <div class="muted" style="margin-top:6px">缺数据时点右上角「⬇ 转换缺失数据」，缺的 nx 一次转上、怀旧服小地图库和伤害数字库也自动建，进度条实时显示。地图 / 找图 / 怪物素材 / 宠物素材 / 人物素材 / 技能特效 / 伤害数字页签均已支持（官方把怪物数值打包在加密包里，等级/血量显示为 0）。</div>`;
       // 地图/找图至少要有 Map.nx + String.nx 才算能浏览
       MAPREADY = !!(cn.map_nx && cn.string_nx);
       refreshLock();
@@ -2434,6 +2464,43 @@ function mdRenderDetail(det, m) {
   draw();
   bindExport($("#md-export"));
 }
+
+async function mdExportFeatures(btn) {
+  const out = $("#md-feat-out");
+  if (btn) { btn.disabled = true; btn.textContent = "导出中…"; }
+  try {
+    await api("/api/mob/features", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    mdFeatPoll(btn, out);
+  } catch (e) {
+    out.innerHTML = `<span class="miss">导出失败：${e.message}</span>`;
+  }
+}
+
+async function mdFeatPoll(btn, out) {
+  try {
+    const p = await api("/api/progress");
+    const f = p.feat || {};
+    if (f.running) {
+      const pct = f.total ? Math.round((f.done / f.total) * 100) : 0;
+      if (btn) btn.textContent = "导出中… " + pct + "%（" + f.done + "/" + f.total + "）";
+      if (out) out.innerHTML = '<span class="muted">' + esc(f.stage || "准备中") + " · " + f.done + "/" + f.total + " 只怪</span>";
+      setTimeout(() => mdFeatPoll(btn, out), 1000);
+      return;
+    }
+    if (f.error) {
+      out.innerHTML = '<span class="miss">导出失败：' + esc(f.error) + "</span>";
+    } else if (f.result) {
+      const d = f.result;
+      out.innerHTML = "✅ 已导出 <b>" + d.mobs + "</b> 只怪 / <b>" + d.vectors + "</b> 条向量 → <code>" + esc(d.dir) + "</code>";
+    }
+  } catch (e) { /* 进度接口抖动：本轮跳过 */ }
+  if (btn) { btn.disabled = false; btn.textContent = "🧠 导出怪物特征数据"; }
+}
+
+$("#md-features").onclick = () => mdExportFeatures($("#md-features"));
 
 function mdPlay(key, stage, Z) {
   clearTimeout(MD.timer);
@@ -3351,6 +3418,7 @@ async function dzDetail(iid) {
 const MODE_HINT = {
   map: "左侧选一张地图 → 预览 / 导出",
   mob: "左侧选一只怪 → 看逐帧动画 / 导出",
+  pet: "导出单只或全部宠物逐帧 PNG",
   drop: "掉落表来自服务端数据 · 点道具看哪些怪掉它",
   char: "左侧换装 → 实时合成 / 导出",
   skill: "左侧选职业和技能 → 看特效动画 / 导出",
@@ -3360,10 +3428,11 @@ const MODE_HINT = {
 };
 let MODE = "map";
 function setMode(m) {
-  if (m !== "mob" && m !== "drop" && m !== "char" && m !== "skill" && m !== "dmg" && m !== "battle" && m !== "yolo") m = "map";
+  if (m !== "mob" && m !== "pet" && m !== "drop" && m !== "char" && m !== "skill" && m !== "dmg" && m !== "battle" && m !== "yolo") m = "map";
   MODE = m;
   $("#pane-map").hidden = m !== "map";
   $("#mobdex").hidden = m !== "mob";
+  $("#petdex").hidden = m !== "pet";
   $("#dropdex").hidden = m !== "drop";
   $("#chardex").hidden = m !== "char";
   $("#skdex").hidden = m !== "skill";
@@ -3375,6 +3444,7 @@ function setMode(m) {
   if (m !== "map") $("#mapzoom").hidden = true;
   if (m === "mob") mdOpen(null);
   else { clearTimeout(MD.timer); MD.gen++; }
+  if (m === "pet") petOpen();
   if (m === "drop") dzOpen();
   else clearTimeout(DZ.timer);
   if (m === "char") chOpen();
@@ -4512,6 +4582,254 @@ document.addEventListener("keydown", (e) => {
   if (MODE !== "map") { setMode("map"); return; }
   if (!$("#mapzoom").hidden) mzClose();
 });
+/* ---------------- 宠物素材：全部宠物列表 + 逐帧导出 ---------------- */
+const PET = {
+  rows: [], view: [], sel: null, loaded: false, data: null,
+  timer: null, gen: 0, anim: "", zoom: 4,
+};
+
+async function petOpen() {
+  if (PET.loaded) { petRender(); return; }
+  const out = $("#pet-out");
+  out.innerHTML = '<span class="muted">读取宠物列表…</span>';
+  try {
+    const d = await api("/api/pets");
+    PET.rows = d.pets || [];
+    PET.loaded = true;
+    out.textContent = "";
+    petRender();
+  } catch (e) {
+    out.innerHTML = `<span class="miss">列表读取失败：${esc(e.message)}</span>`;
+  }
+}
+
+function petRender() {
+  const q = ($("#pet-q").value || "").trim().toLowerCase();
+  PET.view = q ? PET.rows.filter((p) =>
+    String(p.id).includes(q) || String(p.name || "").toLowerCase().includes(q)) : PET.rows;
+  $("#pet-count").textContent = `${PET.view.length} / ${PET.rows.length} 只`;
+  $("#pet-list").innerHTML = PET.view.map((p) => `
+    <div class="it${PET.sel && PET.sel.id === p.id ? " on" : ""}" data-id="${esc(p.id)}">
+      <span class="id">${esc(p.id)}</span><span class="nm">${esc(p.name || "（未命名）")}</span>
+    </div>`).join("");
+}
+
+function petFrameSort(a, b) {
+  const an = typeof a.frame === "number", bn = typeof b.frame === "number";
+  if (an && bn) return a.frame - b.frame;
+  if (an !== bn) return an ? -1 : 1;
+  return String(a.frame).localeCompare(String(b.frame), "zh-CN", { numeric: true });
+}
+
+function petGroupAnims(frames) {
+  const groups = new Map();
+  for (const f of frames) {
+    if (!groups.has(f.anim)) groups.set(f.anim, []);
+    groups.get(f.anim).push(f);
+  }
+  for (const list of groups.values()) list.sort(petFrameSort);
+  return groups;
+}
+
+function petFrameCaption(f) {
+  const frame = typeof f.frame === "number"
+    ? String(f.frame).padStart(2, "0") : String(f.frame);
+  return `${f.anim}_${frame} · ${f.w}×${f.h}`;
+}
+
+function petCellHTML(f, box, zoom, index) {
+  const left = (-f.ox - box.minx) * zoom;
+  const top = (-f.oy - box.miny) * zoom;
+  return `<figure class="fcell petfcell" data-i="${index}" style="margin:0"><div class="fbx"
+      style="width:${box.W * zoom}px;height:${box.H * zoom}px">
+      <img src="${esc(f.url)}" loading="lazy"
+           style="left:${left}px;top:${top}px;width:${f.w * zoom}px;height:${f.h * zoom}px">
+    </div><figcaption class="fcap">${esc(petFrameCaption(f))}</figcaption></figure>`;
+}
+
+async function petDetail(p) {
+  if (!p) return;
+  const gen = ++PET.gen;
+  clearTimeout(PET.timer);
+  PET.timer = null;
+  PET.data = null;
+  PET.anim = "";
+  $("#pet-export-one").disabled = false;
+  const det = $("#pet-detail");
+  det.innerHTML = `<div style="font-size:15px;font-weight:600">${esc(p.name || "（未命名）")}</div>
+    <div class="muted">id <span style="color:var(--acc2)">${esc(p.id)}</span></div>
+    <div style="margin-top:10px" class="pill">${p.anims} 个动作</div>
+    <div class="pill">${p.frames} 帧</div>
+    <div style="margin-top:12px" class="muted">读取已导出的动画帧…</div>`;
+  try {
+    const d = await api(`/api/pet/frames/${encodeURIComponent(p.id)}`);
+    if (gen !== PET.gen || PET.sel !== p) return;
+    PET.data = d;
+    petRenderPreview(det, p, d);
+  } catch (e) {
+    if (gen !== PET.gen || PET.sel !== p) return;
+    const noFrames = /尚未导出|PNG 文件缺失/.test(e.message);
+    det.innerHTML = `<div style="font-size:15px;font-weight:600">${esc(p.name || "（未命名）")}</div>
+      <div class="muted">id <span style="color:var(--acc2)">${esc(p.id)}</span></div>
+      <div class="${noFrames ? "muted" : "miss"}" style="margin-top:12px">
+        ${noFrames ? "还不能预览，因为这只宠物还没有已导出的 PNG。" : "预览读取失败：" + esc(e.message)}
+      </div>
+      ${noFrames ? `<div class="muted" style="margin-top:8px">
+        先点顶部「导出选中」，完成后这里会自动显示动画播放和逐帧图。</div>
+        <button class="mini" id="pet-detail-export" style="margin-top:12px">⬇ 导出选中宠物</button>` : ""}
+      <div class="muted" style="margin-top:14px">输出目录：<code>.exports/pets/</code></div>`;
+    const btn = $("#pet-detail-export");
+    if (btn) btn.onclick = () => petExport($("#pet-export-one"), p.id);
+  }
+}
+
+function petRenderPreview(det, pet, data) {
+  const frames = data.frames || [];
+  const groups = petGroupAnims(frames);
+  if (!groups.size) {
+    det.innerHTML = `<span class="miss">这只宠物没有可预览的帧。</span>`;
+    return;
+  }
+  let maxW = 1, maxH = 1;
+  for (const list of groups.values()) {
+    const box = mdAnimBox(list);
+    maxW = Math.max(maxW, box.W);
+    maxH = Math.max(maxH, box.H);
+  }
+  let zooms = [1, 2, 4, 6, 8].filter((z) => maxW * z <= 620 && maxH * z <= 460);
+  if (!zooms.length) zooms = [1];
+  if (!zooms.includes(1)) zooms.unshift(1);
+  let zoom = [...zooms].reverse().find((z) => z <= 4) || 1;
+  PET.zoom = zoom;
+  const standKey = ["stand0", "stand", "stand1"].find((key) => groups.has(key));
+  PET.anim = standKey || groups.keys().next().value;
+
+  det.innerHTML = `<div class="petmeta">
+      <div style="font-size:15px;font-weight:600">${esc(pet.name || data.name || "（未命名）")}</div>
+      <span class="pill">id ${esc(pet.id)}</span>
+      <span class="pill"><b>${data.count || frames.length}</b> 帧</span>
+      <span class="pill"><b>${groups.size}</b> 个动作</span>
+    </div>
+    <div class="muted" style="margin-bottom:8px">预览直接读取 <code>.exports/pets/</code> 中已导出的 PNG。点击动作切换动画。</div>
+    <div class="zoombar"><span class="muted">缩放：</span>
+      ${zooms.map((z) => `<button class="zb${z === zoom ? " on" : ""}" data-z="${z}">${z}x</button>`).join("")}
+      <span class="muted">像素保持原始比例</span></div>
+    <div class="mb-player" id="pet-player"></div>
+    <div id="pet-anim"></div>`;
+
+  const player = $("#pet-player");
+  const animHost = $("#pet-anim");
+  let activeCell = null;
+
+  const drawFrames = () => {
+    activeCell = null;
+    const list = groups.get(PET.anim) || [];
+    const box = mdAnimBox(list);
+    animHost.innerHTML = `<div class="animgrp"><div class="ahead">
+        <span class="aname">${esc(PET.anim)}</span>
+        <span class="muted">${list.length} 帧 · 整体包围盒 ${box.W}×${box.H}（游戏内）</span>
+      </div><div class="fgrid">${list.map((f, i) => petCellHTML(f, box, zoom, i)).join("")}</div></div>`;
+  };
+
+  player.innerHTML = `<div class="pchipbar">${[...groups.keys()].map((name) =>
+    `<button class="pchip${name === PET.anim ? " on" : ""}" data-a="${esc(name)}">▶ ${esc(name)}</button>`).join("")}</div>
+    <div class="pstagewrap"><div class="mb-stage" id="pet-stage"></div></div>`;
+
+  const stage = $("#pet-stage");
+  const restart = () => {
+    petPlay(PET.anim, groups.get(PET.anim), stage, zoom, (index) => {
+      if (activeCell) activeCell.classList.remove("on");
+      activeCell = animHost.querySelector(`.petfcell[data-i="${index}"]`);
+      if (activeCell) activeCell.classList.add("on");
+    });
+  };
+
+  player.querySelectorAll(".pchip").forEach((chip) => chip.onclick = () => {
+    PET.anim = chip.dataset.a;
+    player.querySelectorAll(".pchip").forEach((x) => x.classList.remove("on"));
+    chip.classList.add("on");
+    drawFrames();
+    restart();
+  });
+  det.querySelectorAll(".zoombar .zb").forEach((button) => button.onclick = () => {
+    det.querySelectorAll(".zoombar .zb").forEach((x) => x.classList.remove("on"));
+    button.classList.add("on");
+    zoom = +button.dataset.z;
+    PET.zoom = zoom;
+    drawFrames();
+    restart();
+  });
+
+  drawFrames();
+  restart();
+}
+
+function petPlay(key, frames, stage, zoom, onFrame) {
+  clearTimeout(PET.timer);
+  PET.timer = null;
+  if (!frames || !frames.length) {
+    stage.replaceChildren();
+    return;
+  }
+  const gen = ++PET.gen;
+  const box = mdAnimBox(frames);
+  stage.style.width = box.W * zoom + "px";
+  stage.style.height = box.H * zoom + "px";
+  stage.replaceChildren();
+  const img = document.createElement("img");
+  stage.append(img);
+  let index = 0;
+  const step = () => {
+    if (gen !== PET.gen) return;
+    const f = frames[index % frames.length];
+    img.src = f.url;
+    img.style.left = (-f.ox - box.minx) * zoom + "px";
+    img.style.top = (-f.oy - box.miny) * zoom + "px";
+    img.style.width = f.w * zoom + "px";
+    img.style.height = f.h * zoom + "px";
+    onFrame(index % frames.length);
+    index += 1;
+    const delay = Number(f.delay);
+    PET.timer = setTimeout(step, delay > 0 ? delay : 140);
+  };
+  step();
+}
+
+
+async function petExport(btn, only) {
+  const out = $("#pet-out");
+  const old = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = only ? "导出中…" : "全库导出中…";
+  out.innerHTML = '<span class="muted">正在导出，约 12 万张 PNG，请稍候…</span>';
+  try {
+    const d = await api("/api/pet/export", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(only ? { only } : {}),
+    });
+    out.innerHTML = `✅ 已导出 <b>${d.count}</b> 张图 → <code>${esc(d.dir)}</code>`;
+    if (PET.sel && (!only || PET.sel.id === only)) petDetail(PET.sel);
+  } catch (e) {
+    out.innerHTML = `<span class="miss">导出失败：${esc(e.message)}</span>`;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = old;
+  }
+}
+
+$("#pet-q").oninput = petRender;
+$("#pet-list").onclick = (e) => {
+  const it = e.target.closest(".it");
+  if (!it) return;
+  PET.sel = PET.rows.find((p) => p.id === it.dataset.id) || null;
+  $$("#pet-list .it").forEach((x) => x.classList.toggle("on", x === it));
+  petDetail(PET.sel);
+};
+$("#pet-export-one").onclick = (e) => {
+  if (PET.sel) petExport(e.currentTarget, PET.sel.id);
+};
+$("#pet-export-all").onclick = (e) => petExport(e.currentTarget, "");
+
 /* 怪物素材查看器事件 */
 $("#md-q").oninput = mdRenderList;
 /* 掉落图鉴事件 */

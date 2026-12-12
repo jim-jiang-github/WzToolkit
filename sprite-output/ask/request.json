@@ -1,0 +1,13 @@
+{
+ "schema": "generate2dsprite.pixel_look_request.v1",
+ "tool": "pixel_look",
+ "kind": "master",
+ "subject": "A chibi pixel-art character base for a side-scrolling game: big round head about 2.5 heads tall in total, big eyes, small hands and feet, bald, simple face, plain solid tight t-shirt and shorts, standing facing slightly right, arms a little away from the body, fully visible hands and feet",
+ "key": "blue",
+ "outline": "rule",
+ "references": [
+  "C:\\Users\\JimJiang\\Documents\\GitHub\\WzToolkit\\sprite-output\\ref-figure.png"
+ ],
+ "size": "1024x1024",
+ "next": "route_media.py image --prompt-file prompt.txt --reference C:\\Users\\JimJiang\\Documents\\GitHub\\WzToolkit\\sprite-output\\ref-figure.png --size 1024x1024 --out-dir <take>; then pixel_look.py master --image <take>/generated.png"
+}

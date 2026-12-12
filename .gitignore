@@ -252,3 +252,5 @@ vendor/**/*.obj
 vendor/**/*.lib
 vendor/**/*.pdb
 vendor/**/*.idb
+/pet-crash-test2
+/.forge

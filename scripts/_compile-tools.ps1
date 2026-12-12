@@ -131,11 +131,11 @@ if (-not (Test-Path $lz4obj)) { throw 'missing lz4.obj - build wz2nx first' }
 $nl_inc = @((Join-Path $NLNX_INC 'NoLifeNx'), $NLNX_INC) + $VC_INC
 $nl_lib = @($NLNX_LIB) + $VC_LIB
 
-foreach ($t in @('nxmap','nxmob','nxscan','nxchar','nxskill','nxnpc')) {
+foreach ($t in @('nxmap','nxmob','nxscan','nxchar','nxskill','nxnpc','nxpet')) {
     if (-not (Want $t)) { continue }
     $objdir = Join-Path $OBJ $t; New-Item -ItemType Directory -Force -Path $objdir | Out-Null
     $inc_t = $nl_inc
-    if ($t -in @('nxmob','nxskill','nxnpc')) {
+    if ($t -in @('nxmob','nxskill','nxnpc','nxpet')) {
         # these tools include <lz4.h> directly (they validate frame headers while compositing)
         $inc_t = @((Join-Path $NLNX_INC 'NoLifeNx\nlnx\includes\lz4_v1_8_2_win64\include')) + $nl_inc
     }
@@ -152,3 +152,4 @@ Write-Host 'All done. Tools:'
 Get-ChildItem $BIN -Filter *.exe | ForEach-Object { Write-Host ("  {0}  {1} bytes" -f $_.Name, $_.Length) }
 Write-Host ''
 Write-Host 'Start the WebUI:  double-click bin\wztool.exe   (or: bin\wztool.exe web / python src\wztool.py web)'
+
