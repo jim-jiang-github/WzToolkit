@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "id": "cls.sprite.descriptor-v1",
+  "version": "1.1.0",
+  "kind": "sprite",
+  "output": "sprite_descriptor",
+  "priority": 100,
+  "match": {
+    "min_size": 32,
+    "bytes_hex": {
+      "offset": 16,
+      "value": "010000000f10bbfe"
+    }
+  },
+  "engine": "python",
+  "entry": "driver.py",
+  "factory": "create_driver"
+}

@@ -1129,7 +1129,7 @@ async function wzjsRebuild() {
   try {
     const d = await api("/api/convert", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ files: [] }),
+      body: JSON.stringify({ files: [], mode: "cls" }),
     });
     if (!d.started) {          // 已是最新（比如别的标签页刚转完）：直接刷新列表
       CLS_MAPS = null;
@@ -1793,7 +1793,7 @@ $("#ws-cv").onclick = (e) => {
   e.stopPropagation();
   $("#ws-pop").hidden = false;   // 展开面板，进度条 / 日志看得见
   // 缺 nx 也好、只缺怀旧服库也好，都交给后端一次补齐（空数组 = 缺什么补什么）
-  convert(CN_MISSING);
+  convert(CN_MISSING, "both");
 };
 $("#ws-path").onclick = pickDir;
 let LIFE = new Set();  // 有怪（life 里有 mob）的地图 id
@@ -1924,8 +1924,12 @@ async function scan() {
       $("#ws-mini").textContent = `国服官方 · ${cn.map_nx ? "已转换" : "待转换"}`;
       $("#wz-table").innerHTML = `
         <table><tr><th>数据源</th><th>状态</th><th style="text-align:right">${(missing.length || CN_NEED_CLS || CN_NEED_WZJS || CN_NEED_DMG || CN_NEED_POOL)
-            ? `<button class="mini" id="cn-cv-all"
-                title="把缺失的 nx 一次性排队转换；怀旧服小地图库/大图库（含客户端更新后的重建）/伤害数字库/玩家外观池没建好也会接着自动建（转完进度条自动停）">⬇ 转换缺失数据</button>`
+            ? `<button class="mini" id="cn-cv-only"
+                title="只转换国服：缺的 .nx、伤害数字库和玩家外观池；不建怀旧服缓存">只转国服</button>
+               <button class="mini" id="cn-cv-cls"
+                title="只构建怀旧服：小地图库和大图库；不转换国服 .nx">只转怀旧服</button>
+               <button class="mini" id="cn-cv-all"
+                title="国服 + 怀旧服一起补齐（原来的转换缺失数据）">两个一起</button>`
             : ""}</th></tr>
         <tr><td>Map.nx（全量 10 分片 + Back/Tile/Obj 位图，约 23 GB）</td>
             <td>${cn.map_nx ? `<span class="ok">已转换（${cn.map_nx_mb} MB）</span>` : '<span class="miss">未转换</span>'}</td>
@@ -1982,7 +1986,7 @@ async function scan() {
   } catch (e) { fail(e); }
 }
 
-async function convert(names) {
+async function convert(names, mode = "both") {
   // 点名的 .nx（国服表格右上角「⬇ 转换缺失数据」传缺的那几项）。
   // files 为空 ≠ 没事做：后端 /api/convert 收到空列表是「缺什么补什么」——
   // 怀旧服小地图库 / 大图库（含客户端更新后的重建）/ 伤害数字库 /
@@ -1992,11 +1996,13 @@ async function convert(names) {
   try {
     const d = await api("/api/convert", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ files }),
+      body: JSON.stringify({ files, mode }),
     });
     if (!d.started) { $("#cv-note").textContent = d.message; scan(); return; }
     // 任务已排队：立刻禁用转换/清除按钮（进度轮询随后会持续按 busy 状态锁定）
-    const cvb = $("#cn-cv-all"); if (cvb) cvb.disabled = true;
+    ["#cn-cv-only", "#cn-cv-cls", "#cn-cv-all"].forEach((sel) => {
+      const b = $(sel); if (b) b.disabled = true;
+    });
     const wpb = $("#wipe-go"); if (wpb) wpb.disabled = true;
     $("#cv-note").textContent = "";
     TIMER = setInterval(pollJob, 1000);
@@ -2075,7 +2081,9 @@ async function tickProgress() {
   const busy = !!(p.convert.running || p.minimap.running || p.auto.running
                   || (p.cls && p.cls.running) || (p.clsmap && p.clsmap.running));
   if (busy !== BUSY) { BUSY = busy; refreshLock(); }   // 导入中锁住下方浏览区
-  const cvb = $("#cn-cv-all"); if (cvb) cvb.disabled = busy;
+  ["#cn-cv-only", "#cn-cv-cls", "#cn-cv-all"].forEach((sel) => {
+    const b = $(sel); if (b) b.disabled = busy;
+  });
   const wpb = $("#wipe-go"); if (wpb) wpb.disabled = busy;
   const hcv = $("#ws-cv"); if (hcv) hcv.disabled = busy;
   // 工作区栏背景进度条：导入时整条栏后面涌起半透明进度
@@ -4642,7 +4650,9 @@ $("#wz-table").addEventListener("click", (e) => {
   const t = e.target.closest ? e.target.closest("button") : e.target;
   // 按钮只在有缺失时才渲染；有没有活干交给后端判定（返回 started:false 会显示原因）。
   // CN_MISSING 为空也必须发请求：只缺怀旧服库时后端要靠空列表触发建库/重建。
-  if (t && t.id === "cn-cv-all") convert(CN_MISSING);
+  if (t && t.id === "cn-cv-only") convert(CN_MISSING, "cn");
+  if (t && t.id === "cn-cv-cls") convert([], "cls");
+  if (t && t.id === "cn-cv-all") convert(CN_MISSING, "both");
   if (t && t.id === "wipe-go") wipeData();
 });
 // 页面打开时若后台已在跑（转换 / 小地图索引 / 兜底生成 / 怀旧服库 / 怀旧服大图库），直接把进度条接上

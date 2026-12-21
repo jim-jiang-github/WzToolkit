@@ -106,6 +106,7 @@ if errorlevel 2 (
 set "PYTHONPATH=%PYLIBS%"
 "%PY%" -m PyInstaller --clean --noconfirm --onefile --name wztool ^
     --add-data "%ROOT%\vendor;vendor" ^
+    --add-data "%ROOT%\plugins;plugins" ^
     --add-data "%ROOT%\webui;webui" ^
     --add-data "%ROOT%\src\mob_boss_ref.json;." ^
     --collect-all "UnityPy" ^

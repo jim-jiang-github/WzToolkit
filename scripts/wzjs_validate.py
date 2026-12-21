@@ -5,18 +5,21 @@
 """
 import sys, os, time
 from collections import Counter
+from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-import UnityPy
+from vendor.cls_adapter import load_bundle
 from vendor.wzjs import parse_blob, TYPE_SUB
 
-W = r"C:\Program Files\上海数龙科技有限公司\冒险岛online\mxdclassic\Maplestory_Classic_Data\StreamingAssets\aa\w"
+W = Path(r"C:\Program Files\上海数龙科技有限公司\冒险岛online\mxdclassic\Maplestory_Classic_Data\StreamingAssets\aa\w")
 
 
 def main():
     t0 = time.time()
-    env = UnityPy.load(W + r"\json_573635e18aaf09bb1af0a8f165b71c75.bundle")
-    objs = [o for o in env.objects if o.type.name == "MonoBehaviour"]
+    objs = []
+    for bundle in sorted(W.glob("json_*.bundle")):
+        env = load_bundle(bundle, source_dir=W)
+        objs.extend(o for o in env.objects if o.type.name == "MonoBehaviour")
     ok, fail = 0, 0
     types = Counter()
     numeric_maps = 0

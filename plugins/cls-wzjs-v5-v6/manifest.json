@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "id": "cls.wzjs.v5-v6",
+  "version": "1.2.0",
+  "kind": "document",
+  "output": "wzjs_map",
+  "priority": 100,
+  "engine": "python",
+  "entry": "driver.py",
+  "factory": "create_driver",
+  "probe": "probe"
+}

@@ -62,16 +62,11 @@ except ImportError:                            # pragma: no cover
 # ---------------------------------------------------------------- 路径与常量
 
 if getattr(sys, "frozen", False):
-    # PyInstaller 打包后：exe 可以在项目根，也可以放在 bin\ 里
-    # （bin\wztool.exe 和 nxmap.exe 这些原生工具放一起）。往上找带 vendor\ / webui\
-    # 的那层当项目根，这样只有一份判断、其它路径（bin\.cache\.exports）全都对。
+    # 打包后的 .cache / .exports / workspace.json 始终按 exe 所在目录计算。
+    # vendor / webui 这类只读资源来自 PyInstaller 的临时解压目录。
     _exe_dir = Path(sys.executable).resolve().parent
-    _ME = getattr(sys, "_MEIPASS", None)        # 打包进去的纯资源走临时解压目录
+    _ME = getattr(sys, "_MEIPASS", None)
     ROOT = _exe_dir
-    for _cand in (_exe_dir, _exe_dir.parent):
-        if (_cand / "vendor").exists() or (_cand / "webui").exists():
-            ROOT = _cand
-            break
     VENDOR = Path(_ME) / "vendor" if _ME and (Path(_ME) / "vendor").exists() else ROOT / "vendor"
 else:
     # 源码模式：本文件在 src\ 里，往上找带 vendor\ / webui\ 的那层当项目根
@@ -89,6 +84,12 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 BIN = ROOT / "bin"
+# 打包后的 exe 常被单独放到一个目录（例如 D:\bin），原生工具就和 exe 同层。
+# 标准项目布局仍用 ROOT\bin；只有找不到时才回退到 exe 同目录。
+if getattr(sys, "frozen", False) and not (BIN / "NoLifeWzToNx.exe").exists():
+    _exe_dir = Path(sys.executable).resolve().parent
+    if (_exe_dir / "NoLifeWzToNx.exe").exists():
+        BIN = _exe_dir
 CACHE = ROOT / ".cache"
 EXPORTS = ROOT / ".exports"
 WEBUI = ROOT / "webui"                          # Web UI 页面目录（cli.html）
@@ -1589,6 +1590,12 @@ def c_map_imgsearch(image: str) -> dict:
 CLS_MMIDX = CACHE / "minimap-cls"
 CLS_MASKS = CLS_MMIDX / "masks"
 CLS_THUMBS_NPZ = CLS_MMIDX / "thumbs.npz"
+
+
+def _cls_adapter_stamp() -> str:
+    """客户端格式适配层与插件的联合指纹，插件变化后自动淘汰旧缓存。"""
+    from vendor.cls_adapter import adapter_fingerprint
+    return adapter_fingerprint()
 CLS_SIGVER = 4                              # 签名算法版本：4=填 UI 底色（3=多视口，2=底部视口，1=整张）
 CLS_VIEWPORTS = 3                           # 镜头跟随人物，签名按三个视口窗口各存一份
 CLS_BG = 63                                 # 怀旧服小地图 UI 背景板灰度（游戏截图实测）
@@ -1631,7 +1638,8 @@ def _cls_ready() -> bool:
         b = Path(meta["bundle"])
         return (CLS_MMIDX / "index.json").is_file() and CLS_THUMBS_NPZ.is_file() \
             and b.is_file() and b.stat().st_mtime == meta.get("mtime") \
-            and b.stat().st_size == meta.get("size")
+            and b.stat().st_size == meta.get("size") \
+            and meta.get("adapter") == _cls_adapter_stamp()
     except (OSError, ValueError, KeyError):
         return False
 
@@ -1679,7 +1687,7 @@ def _cls_names() -> dict:
     if w is None:
         return {}
     try:
-        stamp = max(p.stat().st_mtime for p in (w / "w").glob("json_*.bundle"))
+        stamp = f"{max(p.stat().st_mtime for p in (w / 'w').glob('json_*.bundle'))}:{_cls_adapter_stamp()}"
     except ValueError:
         return {}
     st = _cls_names_state["state"]
@@ -1695,11 +1703,12 @@ def _cls_names() -> dict:
         pass
     try:
         import UnityPy
+        from vendor.cls_adapter import load_bundle
     except ImportError:
         return {}
     for b in sorted((w / "w").glob("json_*.bundle")):
         try:
-            env = UnityPy.load(str(b))
+            env = load_bundle(b, source_dir=w / "w")
         except Exception:                    # noqa: BLE001
             continue
         for o in env.objects:
@@ -1759,7 +1768,7 @@ def _cls_tables() -> dict:
     if w is None:
         return empty
     try:
-        stamp = max(p.stat().st_mtime for p in (w / "w").glob("json_*.bundle"))
+        stamp = f"{max(p.stat().st_mtime for p in (w / 'w').glob('json_*.bundle'))}:{_cls_adapter_stamp()}"
     except ValueError:
         return empty
     st = _cls_tables_state["state"]
@@ -1775,12 +1784,13 @@ def _cls_tables() -> dict:
         pass
     try:
         import UnityPy
+        from vendor.cls_adapter import load_bundle
     except ImportError:
         return empty
     found: dict[str, list[str]] = {}
     for b in sorted((w / "w").glob("json_*.bundle")):
         try:
-            env = UnityPy.load(str(b))
+            env = load_bundle(b, source_dir=w / "w")
         except Exception:                      # noqa: BLE001
             continue
         for o in env.objects:
@@ -1835,7 +1845,7 @@ def _cls_itemnames() -> dict:
     if w is None:
         return {}
     try:
-        stamp = max(p.stat().st_mtime for p in (w / "w").glob("json_*.bundle"))
+        stamp = f"{max(p.stat().st_mtime for p in (w / 'w').glob('json_*.bundle'))}:{_cls_adapter_stamp()}"
     except ValueError:
         return {}
     st = _cls_items_state["state"]
@@ -1852,11 +1862,12 @@ def _cls_itemnames() -> dict:
     names: dict[str, str] = {}
     try:
         import UnityPy
+        from vendor.cls_adapter import load_bundle
     except ImportError:
         return names
     for b in sorted((w / "w").glob("json_*.bundle")):
         try:
-            env = UnityPy.load(str(b))
+            env = load_bundle(b, source_dir=w / "w")
         except Exception:                    # noqa: BLE001
             continue
         for o in env.objects:
@@ -1926,6 +1937,7 @@ def _wzjs_stamp(w: Path) -> str:
         for p in sorted((w / "w").glob(pat)):
             st = p.stat()
             parts.append(f"{p.name}:{st.st_mtime:.0f}:{st.st_size}")
+    parts.append(f"adapter:{_cls_adapter_stamp()}")
     return "|".join(parts)
 
 
@@ -2617,6 +2629,7 @@ def _cls_build() -> None:
         import struct
         try:
             import UnityPy
+            from vendor.cls_adapter import load_bundle
         except ImportError:
             raise CliError("缺 UnityPy —— 先跑 python scripts\\deps.py（依赖装在 .pylibs\\）", 1)
         _clsjob.update(running=True, error="", done=0, total=0, stage="定位数据包")
@@ -2630,24 +2643,30 @@ def _cls_build() -> None:
         if cached is not None:
             bundle = cached
             _clsjob.update(stage=f"打开 {bundle.name[:20]}…")
-            env = UnityPy.load(str(bundle))
-            if not any(o.type.name == "MonoBehaviour" and b"miniMap/canvas" in o.get_raw_data()[:400]
+            env = load_bundle(bundle, source_dir=w / "w")
+            if not any(o.type.name == "MonoBehaviour" and b"miniMap/canvas" in o.get_raw_data()
                        for o in env.objects):
                 env = None                        # 缓存的包里没有了（客户端大更新）：重新探测
         if env is None:
             cands = sorted((w / "w").glob("spritesheet_*.bundle"),
                            key=lambda p: p.stat().st_size, reverse=True)
-            for i, p in enumerate(cands[:6]):
-                _clsjob.update(stage=f"探测数据包 {i + 1}/{min(6, len(cands))}：{p.name[:20]}…")
-                env = UnityPy.load(str(p))
-                if any(o.type.name == "MonoBehaviour" and b"miniMap/canvas" in o.get_raw_data()[:400]
-                       for o in env.objects):
+            for i, p in enumerate(cands):
+                _clsjob.update(stage=f"探测数据包 {i + 1}/{len(cands)}：{p.name[:20]}…")
+                env = load_bundle(p, source_dir=w / "w")
+                hit = False
+                for o in env.objects:
+                    if o.type.name != "MonoBehaviour":
+                        continue
+                    if b"miniMap/canvas" in o.get_raw_data():
+                        hit = True
+                        break
+                if hit:
                     bundle = p
                     break
                 env = None
         if env is None or bundle is None:
-            raise CliError("canvas atlas 不在前 6 大的 spritesheet 里 —— 客户端结构变了，"
-                           "把 aa\\w 目录发出来看看", 1)
+            raise CliError("所有 spritesheet 里都找不到 miniMap/canvas —— 客户端结构变了，"
+                           "把 aa/w 目录发出来看看", 1)
 
         # 描述符：MonoBehaviour 里 [0,0,0,W,H,pivX,pivY,0]（W×H 是真实区域）
         _clsjob.update(stage="解析 canvas 描述符")
@@ -2714,7 +2733,8 @@ def _cls_build() -> None:
         st = bundle.stat()
         (CLS_MMIDX / "index.meta.json").write_text(json.dumps({
             "bundle": str(bundle), "mtime": st.st_mtime, "size": st.st_size,
-            "bundle_atime": time.time(), "count": len(index)}), encoding="utf-8")
+            "bundle_atime": time.time(), "count": len(index),
+            "adapter": _cls_adapter_stamp()}), encoding="utf-8")
         _clsjob["total"] = _clsjob["done"] = len(index)
         _cls_thumbs_build(progress=True)
         _clsjob["stage"] = ""
@@ -9473,7 +9493,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 return
             self._api(c_workspace, b["path"])
         elif path == "/api/convert":
-            self._api(_web_convert, b.get("files") or [], bool(b.get("force")))
+            self._api(_web_convert, b.get("files") or [], bool(b.get("force")), str(b.get("mode") or "both"))
         elif path == "/api/reconvert":
             self._api(_web_reconvert)
         elif path == "/api/clsbuild":
@@ -9559,78 +9579,78 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self._send_json(404, {"detail": f"no route: {path}"})
 
 
-def _web_convert(names: list[str], force: bool) -> dict:
-    """web 版转换：后台线程跑，前端轮询 /api/job（和页面现有约定一致）。
-
-    国服模式下一键全包：缺的 nx 依次转 + 怀旧服小地图库没建好就顺手建上
-    （前端不再有单独的「建库」按钮，一个按钮把数据备齐）。
-    """
+def _web_convert(names: list[str], force: bool, mode: str = "both") -> dict:
+    """Web 转换入口。mode=cn 只转国服，cls 只建怀旧服，both 两者都补。"""
+    mode = (mode or "both").lower()
+    if mode not in ("cn", "cls", "both"):
+        raise CliError(f"未知转换模式：{mode}", 1)
     _need_tools()
-    todo: list[Path] = []
+
+    want_cn = mode in ("cn", "both")
+    want_cls = mode in ("cls", "both")
+
     cls_todo = False
+    wzjs_todo = False
+    if want_cls and _cls_w_dir() is not None:
+        cls_todo = not _cls_ready() and not _clsjob["running"]
+        wzjs_todo = not _wzjs_ready() and not _wzjsjob["running"]
+
+    cn_todo: list[str] | None = None
+    legacy_todo: list[Path] = []
     dmg_todo = False
-    # 怀旧服 WZJS 大图库（1750 张可渲染地图）没建好/客户端更新过期 → 统一并进
-    # 这一次转换任务（两种数据源模式都生效——大图库只看 mxdclassic Unity 包）
-    wzjs_todo = (_cls_w_dir() is not None and not _wzjs_ready()
-                 and not _wzjsjob["running"])
-    # 玩家外观池：Character.nx 就绪即可预渲染（YOLO 导出每窗口读现成 PNG，
-    # 不建的话导出会退回逐窗口 nxchar，慢几十倍）。跟其它库一样并进这次任务。
-    # 只看「池是否就绪」、不看「此刻有没有 Character.nx」——首次转换时人物素材
-    # 是这次才转出来的，建池放到 work() 末尾（转换完成后）执行即可覆盖两种
-    # 数据源模式；真没有人物素材时建池只记一行失败日志，不阻断其它库。
-    pool_todo = not _player_pool_ready()
+    pool_todo = False
+    mapall_todo = False
     mapinfo_todo = False
-    if _cn_mode() is not None:
-        paths = {"String.nx": CN_NX / "String.nx", "Map.nx": CN_NX / "Map.nx",
-                 "Mob.nx": CN_NX / "Mob.nx", "Npc.nx": CN_NX / "Npc.nx",
-                 "Character.nx": CN_NX / "Character.nx", "Skill.nx": CN_NX / "Skill.nx"}
-        # 只转用户点名的那几项（names 为空才退回「缺什么转什么」）
-        todo_names = [n for n in ("String.nx", "Map.nx", "Mob.nx", "Npc.nx",
-                                  "Character.nx", "Skill.nx")
-                      if (not names or n in names)
-                      and not paths[n].exists()]
-        # 怀旧服小地图库（mxdclassic）没建好 → 并进这次任务，转完自动建
-        cls_todo = _cls_w_dir() is not None and not _cls_ready() and not _clsjob["running"]
-        # 伤害数字库（Effect/BasicEff 的 No* 数字集）没建好 → 一样并进这次任务
-        dmg_todo = _dmg_effect_dir() is not None and not _dmg_ready()
-        # 全库出图没跑完 → 同样并进这次任务：转换完自动把每张图的预览缓存
-        # 批量建好（map-all 断点续跑），之后浏览任何图都秒开
-        if (_nx_dir() / "Map.nx").exists():
-            mapall_todo = bool(_map_all_pending())
+
+    if want_cn:
+        if _cn_mode() is not None:
+            cn_paths = {
+                "String.nx": CN_NX / "String.nx",
+                "Map.nx": CN_NX / "Map.nx",
+                "Mob.nx": CN_NX / "Mob.nx",
+                "Npc.nx": CN_NX / "Npc.nx",
+                "Character.nx": CN_NX / "Character.nx",
+                "Skill.nx": CN_NX / "Skill.nx",
+                "Pet.nx": CN_NX / "Pet.nx",
+            }
+            cn_todo = [n for n in cn_paths if not cn_paths[n].exists()]
+            dmg_todo = _dmg_effect_dir() is not None and not _dmg_ready()
+            # 老工作区没有 Character.nx 时 available=false，不把外观池算进任务。
+            pool_todo = not _player_pool_ready()
+            if (_nx_dir() / "Map.nx").exists():
+                mapall_todo = bool(_map_all_pending())
+            else:
+                mapall_todo = "Map.nx" in cn_todo
+            mapinfo_todo = ((_nx_dir() / "Map.nx").exists()
+                            and not _map_info_ready()) or "Map.nx" in cn_todo
         else:
-            mapall_todo = "Map.nx" in todo_names     # 本次会转出 Map.nx → 全量必跑
-        # 现代地图等级限制表（info.lvLimit）：Map.nx 换过/新环境没生成就补齐
-        mapinfo_todo = ((_nx_dir() / "Map.nx").exists()
-                        and not _map_info_ready()) \
-                       or "Map.nx" in todo_names
-        if not todo_names and not cls_todo and not wzjs_todo \
-                and not dmg_todo and not mapall_todo and not pool_todo \
-                and not mapinfo_todo:
-            return {"started": False, "message": "国服数据已转换完成（.cache\\cn）"}
-        cn_todo = todo_names
+            legacy_todo = _convert_pick(_need_ws(), names, force)
     else:
-        ws = _need_ws()
-        todo = _convert_pick(ws, names, force)
-        if not todo and not wzjs_todo:
-            return {"started": False, "message": "选中的都已是 .nx（要重转勾「强制重转」）"}
-        cn_todo = None
-        mapall_todo = False
-    total = len(cn_todo) if cn_todo is not None else len(todo)
+        # 让 work() 走国服分支但不执行任何国服步骤，只跑怀旧服缓存。
+        cn_todo = []
+
+    if not (cn_todo or legacy_todo or cls_todo or wzjs_todo or dmg_todo
+            or pool_todo or mapall_todo or mapinfo_todo):
+        done = {"cn": "国服数据已转换完成", "cls": "怀旧服缓存已就绪",
+                "both": "所有数据已转换完成"}[mode]
+        return {"started": False, "message": done}
+
+    total = len(cn_todo) if cn_todo is not None else len(legacy_todo)
     if cls_todo:
-        total += 1                      # 小地图库算一项，进度条能走满
+        total += 1
     if wzjs_todo:
-        total += 1                      # WZJS 大图库同上
+        total += 1
     if dmg_todo:
-        total += 1                      # 伤害数字库同上
+        total += 1
     if mapall_todo:
-        total += 1                      # 全库出图算一项（进度用它自己的 frac 走满）
+        total += 1
     if mapinfo_todo:
-        total += 1                      # 现代地图 info 等级表算一项
+        total += 1
     if pool_todo:
-        total += 1                      # 玩家外观池算一项
+        total += 1
     with _lock:
         if _job["running"]:
-            raise CliError("已有转换在跑，等它完成", 1)
+            raise CliError("已有转换任务，请等它结束", 1)
         _job.update(id=_job["id"] + 1, running=True, log=[], done=0,
                     total=total, stage="", frac=0.0, error="")
 
@@ -9638,7 +9658,7 @@ def _web_convert(names: list[str], force: bool) -> dict:
         try:
             if cn_todo is not None:
                 if cn_todo:
-                    c_convert_cn(lambda s: _job["log"].append(s), cn_todo,
+                    c_convert_cn(lambda t: _job["log"].append(t), cn_todo,
                                  prog=lambda stage, done, frac=0.0:
                                  _job.update(stage=stage, done=done, frac=frac))
                 _job.update(stage="", done=len(cn_todo), frac=0.0)
@@ -9649,63 +9669,59 @@ def _web_convert(names: list[str], force: bool) -> dict:
                 if wzjs_todo:
                     _job["log"].append(
                         "接着构建怀旧服大图库（WZJS 1750 张地图 → 可渲染缓存，"
-                        "已转过的自动跳过）…")
-                    _wzjs_build(log=lambda s: _job["log"].append(s))
+                        "转过的图会自动跳过）…")
+                    _wzjs_build(log=lambda t: _job["log"].append(t))
                     if _wzjsjob["error"]:
                         _job["log"].append(f"怀旧服大图库出错：{_wzjsjob['error']}")
                     _job["done"] += 1
                 if dmg_todo:
                     _job["log"].append("接着提取伤害数字库（Effect/BasicEff）…")
-                    _dmg_build(lambda s: _job["log"].append(s),
-                               stage=lambda s: _job.update(stage=s, frac=0.0))
+                    _dmg_build(lambda t: _job["log"].append(t),
+                               stage=lambda t: _job.update(stage=t, frac=0.0))
                 if mapinfo_todo:
                     try:
-                        _map_info_table(log=lambda s: _job["log"].append(s))
-                    except Exception as exc:   # noqa: BLE001 - 等级兜底不阻断其它库
-                        _job["log"].append(f"现代地图等级表失败：{exc}（列表仍可用，只是部分图没等级）")
+                        _map_info_table(log=lambda t: _job["log"].append(t))
+                    except Exception as exc:      # noqa: BLE001
+                        _job["log"].append(f"现代地图等级表失败：{exc}（列表仍可用，只是不显示等级）")
                     _job["done"] += 1
                 if mapall_todo:
                     _job["log"].append(
-                        "接着全库出图（每张图的预览缓存；跑完浏览任何图都秒开，"
-                        "可中断、重跑续传）…")
+                        "接着全量预热地图预览缓存：以后打开任意地图无需等待渲染。"
+                        "若现在退出，下次打开地图仍会按需生成。")
                     try:
                         c_map_all(2,
-                                  log=lambda s: _job["log"].append(s),
+                                  log=lambda t: _job["log"].append(t),
                                   prog=lambda stage, frac:
                                   _job.update(stage=stage, frac=frac))
                     finally:
                         _job.update(stage="", frac=0.0)
             else:
-                for wz in todo:
-                    _convert_one(wz, lambda s: _job["log"].append(s))
+                for wz in legacy_todo:
+                    _convert_one(wz, lambda t: _job["log"].append(t))
                     _job["done"] += 1
                 if wzjs_todo:
                     _job["log"].append(
                         "转换完成，接着构建怀旧服大图库（WZJS 1750 张地图 → "
-                        "可渲染缓存，已转过的自动跳过）…")
-                    _wzjs_build(log=lambda s: _job["log"].append(s))
+                        "可渲染缓存，转过的图会自动跳过）")
+                    _wzjs_build(log=lambda t: _job["log"].append(t))
                     if _wzjsjob["error"]:
                         _job["log"].append(f"怀旧服大图库出错：{_wzjsjob['error']}")
                     _job["done"] += 1
-            # 玩家外观池放在两个数据源分支之后：首次转换时 Character.nx 是这次
-            # 才转出来的，此刻才一定有；两种模式都走同一份建池逻辑，进度条不虚。
             if pool_todo:
                 _job["log"].append(
                     "接着预渲染玩家外观池（YOLO 导出每窗口读现成 PNG，"
-                    "不建的话导出会慢几十倍；500 套约 2~3 分钟）…")
+                    "第一次建库后台跑 500 套约 2~3 分钟）…")
                 try:
                     _player_pool_build(
-                        log=lambda s: _job["log"].append(s),
+                        log=lambda t: _job["log"].append(t),
                         prog=lambda done, tot: _job.update(
                             stage=f"玩家外观池 {done}/{tot}", frac=done / max(1, tot)))
-                except Exception as exc:      # noqa: BLE001 - 建池失败不阻断其它库
+                except Exception as exc:      # noqa: BLE001
                     _job["log"].append(f"玩家外观池构建失败：{exc}（导出仍可跑，会慢些）")
                 _job["done"] += 1
                 _job.update(stage="", frac=0.0)
             _job.update(stage="", done=_job["total"], frac=0.0)
             _job["log"].append("全部完成 ✔")
-            # 数据刚变 —— 顺手把小地图库（找图用的 PNG 目录 + 签名索引）预热出来，
-            # 别等用户第一次点「找图」才现解压（那一次要等一分钟）
             minimap_warmup(delay=1.0)
         except Exception as exc:              # noqa: BLE001
             _job["error"] = str(exc)
@@ -9859,18 +9875,8 @@ def cmd_web(args) -> int:
     srv = None
     last_error = None
     for candidate in range(port, min(65536, port + 500)):
-        if _port_busy(candidate):
-            if _is_wztool(candidate):
-                url = f"http://127.0.0.1:{candidate}/"
-                print(f"已有 wztool 服务在跑：{url} —— 直接打开页面，不再起第二个进程。")
-                if not args.no_open:
-                    try:
-                        import webbrowser
-                        webbrowser.open(url)
-                    except Exception:
-                        pass
-                return 0
-            continue
+        # 直接 bind。系统保留端口上 connect_ex 会等 0.6 秒超时，
+        # 先探测再把这类端口扫一遍会让启动卡住一分多钟。
         try:
             srv = _Server(("127.0.0.1", candidate), _Handler)
         except OSError as e:
@@ -10364,9 +10370,3 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
-
-
-
-
-
-

@@ -34,95 +34,15 @@ inlink = WZ 同图内引用（客户端类 WzSpriteSheetInLink）：子路径不
 """
 from __future__ import annotations
 
-import struct
 from pathlib import Path
 
-SCRIPT_SIG = bytes.fromhex("010000000f10bbfe")   # m_Script（fileId=1 高 4B + pathID 低 4B 头）
+from vendor.cls_adapter import parse_sprite_descriptor
+
+SCRIPT_SIG = bytes.fromhex("010000000f10bbfe")
 
 
 def parse_desc(raw: bytes) -> dict:
-    """解析一个描述符。返回 {name, wzpath, atlases, frames, inlinks, end}。
-
-    frames: list[(atlas_idx, subpath, x, y, w, h, pivx, pivy)]
-    inlinks: list[(subpath, v, px, py)]  px/py 为 None 表示不覆盖 pivot
-    解析失败抛 ValueError。尾部 inlink 表解析失败不报错（能解多少算多少）。
-    """
-    if len(raw) < 0x20 or raw[0x10:0x14] != SCRIPT_SIG[:4] or raw[0x14:0x18] != SCRIPT_SIG[4:]:
-        raise ValueError("not a spritesheet descriptor")
-    nl = struct.unpack_from("<I", raw, 0x1C)[0]
-    name = raw[0x20:0x20 + nl].decode("utf-8", "replace")
-    p = (0x20 + nl + 3) & ~3
-    pl = struct.unpack_from("<I", raw, p)[0]
-    p += 4
-    wz = raw[p:p + pl].decode("utf-8", "replace")
-    p = (p + pl + 3) & ~3
-    n_atlas = struct.unpack_from("<I", raw, p)[0]
-    p += 4
-    atlases = []
-    for _ in range(n_atlas):
-        hl = struct.unpack_from("<I", raw, p)[0]
-        p += 4
-        atlases.append(raw[p:p + hl].decode("ascii", "replace"))
-        p = (p + hl + 3) & ~3
-        p += 8                     # 每 atlas 后 8 字节保留（恒 0）
-    fc = struct.unpack_from("<I", raw, p)[0]
-    p += 4
-    frames = []
-    for _ in range(fc):
-        fl = struct.unpack_from("<I", raw, p)[0]
-        p += 4
-        sub = raw[p:p + fl].decode("utf-8", "replace")
-        p = (p + fl + 3) & ~3
-        # atlas_idx 是裸 int（不是 float）——见模块 docstring
-        ai = struct.unpack_from("<I", raw, p)[0]
-        if ai >= n_atlas:          # 兜底：万一是 f32 编码则换算回来
-            fv = struct.unpack_from("<f", raw, p)[0]
-            ai = int(fv) if fv < n_atlas else 0
-        x, y, w, h, px, py = struct.unpack_from("<6f", raw, p + 4)
-        p += 28
-        frames.append((ai, sub, int(x), int(y),
-                       int(w), int(h), px, py))
-    # ---- 尾部：两个 inlink 列表 + u32 保留 ----
-    inlinks: list[tuple] = []
-
-    def _list(pos: int, with_pivot: bool):
-        """解一个 [u32 n][n × [len][path][对齐][u32 v]([2f])] 列表。
-
-        返回 (条目列表, 下一偏移)；结构不合法返回 (已解条目, None)。
-        """
-        if pos + 4 > len(raw):
-            return [], pos
-        n = struct.unpack_from("<I", raw, pos)[0]
-        pos += 4
-        out = []
-        for _ in range(n):
-            if pos + 4 > len(raw):
-                return out, None
-            ln = struct.unpack_from("<I", raw, pos)[0]
-            if ln == 0 or ln > 256 or pos + 4 + ln > len(raw):
-                return out, None
-            s = raw[pos + 4:pos + 4 + ln].decode("utf-8", "replace")
-            pos = (pos + 4 + ln + 3) & ~3
-            if pos + 4 > len(raw):
-                return out, None
-            v = struct.unpack_from("<I", raw, pos)[0]
-            pos += 4
-            px = py = None
-            if with_pivot:
-                if pos + 8 > len(raw):
-                    return out, None
-                px, py = struct.unpack_from("<2f", raw, pos)
-                pos += 8
-            out.append((s, v, px, py))
-        return out, pos
-
-    l1, p2 = _list(p, False)
-    inlinks.extend(l1)
-    if p2 is not None:
-        l2, p3 = _list(p2, True)
-        inlinks.extend(l2)
-    return {"name": name, "wzpath": wz, "atlases": atlases, "frames": frames,
-            "inlinks": inlinks, "end": p}     # end: 主结构结束位置
+    return parse_sprite_descriptor(raw)
 
 
 def build_registry(w_dir: Path, progress=None,
@@ -141,7 +61,7 @@ def build_registry(w_dir: Path, progress=None,
     progress: 可选回调 (stage_str, done, total)。
     返回 {"<wzpath/framesub>": {b, t, p, x, y, w, h, px, py}}
     """
-    import UnityPy                              # 延迟导入：只有建库时才需要
+    from vendor.cls_adapter import load_bundle  # 延迟导入：只有建库时才需要
 
     bundles = sorted(w_dir.glob("spritesheet_*.bundle"),
                     key=lambda p: p.stat().st_size, reverse=True)
@@ -150,7 +70,7 @@ def build_registry(w_dir: Path, progress=None,
     for bi, bpath in enumerate(bundles):
         if progress:
             progress(f"spritesheet {bi + 1}/{len(bundles)}：{bpath.name[12:22]}…", bi, len(bundles))
-        env = UnityPy.load(str(bpath))
+        env = load_bundle(bpath, source_dir=w_dir)
         # 贴图名 → [(pathID, w, h, obj)]
         texs: dict[str, list] = {}
         for o in env.objects:

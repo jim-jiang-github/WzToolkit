@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "id": "cls.bundle.unityfs",
+  "version": "1.0.0",
+  "kind": "bundle",
+  "priority": 10,
+  "match": {
+    "magic_ascii": "UnityFS",
+    "min_size": 20
+  },
+  "engine": "pipeline",
+  "steps": [
+    {
+      "op": "output_original"
+    }
+  ]
+}

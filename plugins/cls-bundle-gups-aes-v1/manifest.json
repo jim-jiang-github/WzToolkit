@@ -1,0 +1,94 @@
+{
+  "schema": 1,
+  "id": "cls.bundle.gups-aes-v1",
+  "version": "1.0.0",
+  "kind": "bundle",
+  "priority": 100,
+  "match": {
+    "magic_hex": "a4acef29",
+    "min_size": 92
+  },
+  "engine": "pipeline",
+  "steps": [
+    {
+      "op": "read_uint32",
+      "offset": 4,
+      "out": "plain_len"
+    },
+    {
+      "op": "read_uint32",
+      "offset": 8,
+      "out": "cipher_len"
+    },
+    {
+      "op": "slice",
+      "offset": 12,
+      "length": "$cipher_len",
+      "out": "ciphertext"
+    },
+    {
+      "op": "slice",
+      "offset": {
+        "add": ["$cipher_len", 12]
+      },
+      "length": 32,
+      "out": "key"
+    },
+    {
+      "op": "slice",
+      "offset": {
+        "add": ["$cipher_len", 44]
+      },
+      "length": 16,
+      "out": "iv"
+    },
+    {
+      "op": "slice",
+      "offset": {"add": ["$cipher_len", 60]},
+      "length": 32,
+      "out": "stored_hash"
+    },
+    {
+      "op": "sha256",
+      "offset": 0,
+      "length": {
+        "add": ["$cipher_len", 60]
+      },
+      "out": "actual_hash"
+    },
+    {
+      "op": "assert_equal",
+      "left": "$actual_hash",
+      "right": "$stored_hash",
+      "message": "bundle SHA-256 校验失败"
+    },
+    {
+      "op": "aes_cbc_pkcs7_decrypt",
+      "data": "$ciphertext",
+      "key": "$key",
+      "iv": "$iv",
+      "out": "prefix"
+    },
+    {
+      "op": "assert_equal",
+      "left": {
+        "len": "$prefix"
+      },
+      "right": "$plain_len",
+      "message": "AES 解密长度不符"
+    },
+    {
+      "op": "assert_prefix",
+      "value": "$prefix",
+      "prefix_hex": "556e6974794653",
+      "message": "解密结果不是 UnityFS"
+    },
+    {
+      "op": "output_bundle",
+      "prefix": "$prefix",
+      "suffix_offset": {
+        "add": ["$cipher_len", 92]
+      }
+    }
+  ]
+}

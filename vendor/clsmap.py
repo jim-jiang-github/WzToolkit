@@ -47,10 +47,10 @@ class BundleTex:
     def _load(self, bundle: str):
         if bundle in self._objs:
             return self._objs[bundle]
-        import UnityPy
+        from vendor.cls_adapter import load_bundle
         by_pid: dict[int, object] = {}
         by_name: dict[str, list] = {}
-        env = UnityPy.load(str(self.w / "w" / bundle))
+        env = load_bundle(self.w / "w" / bundle, source_dir=self.w / "w")
         for o in env.objects:
             if o.type.name != "Texture2D":
                 continue
@@ -121,9 +121,9 @@ class ClsMapSource:
     def _load_names(self) -> dict[str, list[bytes]]:
         if self._by_name:
             return self._by_name
-        import UnityPy
+        from vendor.cls_adapter import load_bundle
         for b in sorted((self.w / "w").glob("json_573635e1*.bundle")):
-            env = UnityPy.load(str(b))
+            env = load_bundle(b, source_dir=self.w / "w")
             for o in env.objects:
                 if o.type.name != "MonoBehaviour":
                     continue
@@ -136,8 +136,8 @@ class ClsMapSource:
         return self._by_name
 
     def _parse(self, raw: bytes) -> dict:
-        from vendor.wzjs import parse_blob
-        return parse_blob(raw)
+        from vendor.cls_adapter import parse_wzjs
+        return parse_wzjs(raw)
 
     def page(self, name: str) -> dict | None:
         """地图页：name = 地图 id（数字，唯一）。"""
