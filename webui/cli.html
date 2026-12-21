@@ -380,6 +380,8 @@
   .animgrp { margin: 10px 0 4px; }
   .animgrp .ahead { display: flex; gap: 8px; align-items: baseline; margin-bottom: 4px; }
   .animgrp .aname { color: var(--acc2); font: 12.5px Consolas, monospace; }
+  .layertag { display:inline-block; font-size:11px; line-height:1.4; border-radius:999px;
+              padding:0 7px; border:1px solid currentColor; white-space:nowrap; }
   .fgrid { display: flex; flex-wrap: wrap; gap: 8px; overflow: auto; }
   .fcell { border: 1px solid var(--line); border-radius: 4px; padding: 3px;
            background: repeating-conic-gradient(#1c2128 0 25%, #10151b 0 50%) 0 0 / 16px 16px; }
@@ -863,6 +865,10 @@
         </label>
         <button class="primary mini" id="sk-export" disabled
                 title="把当前技能的全部特效序列导出成 PNG + manifest.json → .exports/skills/&lt;job&gt;/&lt;skill&gt;/">⬇ 导出到 .exports</button>
+        <button class="mini" id="sk-export-hits" disabled
+                title="只导出 hit/affected/mob 这些贴目标的帧 → .exports/skill_hits/&lt;job&gt;/&lt;skill&gt;/">🎯 导出命中层</button>
+        <button class="mini" id="sk-scan" title="扫描全部技能，列出带命中/贴怪层的技能 → .exports/skill_layers/">📋 扫描命中技能</button>
+        <span class="muted" id="sk-scan-result"></span>
       </div>
       <div class="md-body">
         <div class="md-list" id="sk-list"></div>
@@ -899,13 +905,19 @@
             background:#fff;color:#222;font-size:12px;border:1px solid rgba(128,128,128,.4);border-radius:6px;box-shadow:0 4px 14px rgba(0,0,0,.18)"></div>
         </span>
         <button class="mini" id="bt-mapclear" hidden title="取消地图限定，恢复全库抽怪">✕</button>
+        <select id="bt-layer" title="按特效图层过滤：命中层可用来单独观察怪物受击状态"
+                style="font:inherit;padding:3px 6px;background:inherit;color:inherit;border:1px solid rgba(128,128,128,.4);border-radius:6px">
+          <option value="all">特效：全部</option>
+          <option value="hits">特效：仅命中层</option>
+          <option value="none">特效：关闭（只看受击）</option>
+        </select>
         <button class="mini" id="bt-atk">⚔️ 攻击</button>
         <label class="muted" style="display:flex;align-items:center;gap:4px">
           <input type="checkbox" id="bt-auto" checked> 自动攻击</label>
         <span class="muted" id="bt-info"></span>
       </div>
       <div class="btstage" id="bt-stage"><span class="muted" style="position:absolute;left:50%;top:50%;transform:translate(-50%,-50%)">抽卡中 …</span></div>
-      <div class="muted" id="bt-note" style="margin-top:6px">人物 / 技能 / 怪物 / 伤害样式全部随机——点「🎲 换一批」重新抽；「👾 怪物 / 👑 Boss」切换抽卡怪物池；「🗺 限定地图」只抽那张图里自然刷新的怪（输地图名或 ID 从下拉里选）；「⚔️ 攻击」打一轮：技能特效 + 怪物受击 + 真实排版的伤害数字（5% 概率 Miss）。需要 Mob.nx / Character.nx / Skill.nx / 伤害数字库都已就绪。</div>
+      <div class="muted" id="bt-note" style="margin-top:6px">人物 / 技能 / 怪物 / 伤害样式全部随机——点「🎲 换一批」重新抽；「特效：仅命中层」只把 hit/affected/mob 叠到怪身上；「特效：关闭」保留怪物受击动作和伤害数字，方便单独看怪物受击状态。需要 Mob.nx / Character.nx / Skill.nx / 伤害数字库都已就绪。</div>
     </div>
 
     <!-- YOLO 训练集：左栏复用地图页搜索 UI（无卡片、和地图页同构），右侧 .detail 卡片只放导出相关 -->
@@ -945,6 +957,7 @@
             <label><input type="checkbox" id="yl-cfg-boss" checked> BOSS</label>
             <label><input type="checkbox" id="yl-cfg-drop" checked> 掉落</label>
             <label><input type="checkbox" id="yl-cfg-player" checked> 玩家</label>
+            <label title="先从技能页导出命中层；45% 的怪会切换到受击动作并叠加命中的法效。技能按等级加权，低阶技能出现得更频繁；标注框仍只框怪物本体。"><input type="checkbox" id="yl-cfg-skillhit"> 怪物命中特效（低阶技能优先）</label>
             <label title="边导出边打包：每张图落盘后立刻追加进 .exports/yolo/&lt;轮次&gt;.zip（JPEG 已压缩，只归档不再压）。导出结束 ZIP 直接可用；中途停止/崩溃，已入包的部分仍可正常解压"><input type="checkbox" id="yl-cfg-zip" checked> 边导出边打包 ZIP</label>
             <label title="导出期间调用 Windows 电源管理 API 持续重置空闲计时器，防止系统自动睡眠/休眠把整轮导出冻住；导出完成或点停止后自动恢复默认策略。只挡『空闲自动睡眠』：手动点睡眠、合上笔记本盖子、电池耗尽仍会睡。屏幕照常可以按电源策略关闭"><input type="checkbox" id="yl-cfg-awake" checked> 导出时阻止系统休眠</label>
             <div class="muted" style="font-size:11.5px;margin-top:8px;border-top:1px solid var(--line);padding-top:7px">
@@ -2560,6 +2573,21 @@ async function mdExport(m, btn) {
    逐帧播放（按锚点对齐）→ 导出逐帧 PNG + manifest.json。 */
 const SK = { jobs: null, job: null, items: [], sel: null, data: null,
              timer: null, gen: 0, filt: "all" };
+const SK_LAYER = {
+  target:     { label: "命中/贴怪", color: "#ff8a8a" },
+  projectile: { label: "弹道",       color: "#ffc857" },
+  caster:     { label: "施法本体",   color: "#8ab4ff" },
+  screen:     { label: "全屏",       color: "#c792ea" },
+  summon:     { label: "召唤物",     color: "#7dd3a0" },
+  tile:       { label: "地面/区域",  color: "#7dd3fc" },
+  number:     { label: "数字/文字",  color: "#f0a6ca" },
+  unknown:    { label: "未分类",     color: "#9aa5b1" },
+};
+function skLayer(seq) { return SK_LAYER[seq && seq.layer] || SK_LAYER.unknown; }
+function skLayerHtml(seq) {
+  const L = skLayer(seq);
+  return `<span class="layertag" style="color:${L.color}">${L.label}</span>`;
+}
 
 async function skOpen() {
   if (SK.jobs) { skJobs(); return; }
@@ -2631,6 +2659,7 @@ async function skSelect(s) {
   SK.gen++;
   $$("#sk-list .it").forEach((x) => x.classList.toggle("on", x.dataset.id === s.id));
   $("#sk-export").disabled = false;
+  $("#sk-export-hits").disabled = false;
   const det = $("#sk-detail");
   det.innerHTML = `<div>技能 <b>${s.id}</b> · ${s.name || "（无名）"}<br>
     <span class="muted">正在导出特效帧 …</span></div>`;
@@ -2664,7 +2693,8 @@ function skRenderDetail(det, s) {
     return;
   }
   det.innerHTML = `<div class="flexline"><div>技能 <b>${s.id}</b> · ${s.name || "（无名）"}<br>
-      <span class="muted">${seqs.length} 组特效：${seqs.map((q) => q.name).join(" / ")}</span></div></div>
+      <span class="muted">${seqs.length} 组特效：${seqs.map((q) =>
+        `${q.name}（${skLayer(q).label}）`).join(" / ")}</span></div></div>
     <div class="muted" style="margin:4px 0 2px">${SK.data.dir}</div>
     <div class="mb-player" id="sk-player"></div>
     <div id="sk-anim"></div>
@@ -2674,7 +2704,7 @@ function skRenderDetail(det, s) {
   const drawPlayer = () => {
     clearTimeout(SK.timer);
     const chips = seqs.map((q, i) =>
-      `<button class="pchip${i === 0 ? " on" : ""}" data-a="${i}">▶ ${q.name}</button>`).join("");
+      `<button class="pchip${i === 0 ? " on" : ""}" data-a="${i}">▶ ${q.name} · ${skLayer(q).label}</button>`).join("");
     player.innerHTML = `<div class="pchipbar">${chips}</div>`;
     const wrap = document.createElement("div");
     wrap.className = "pstagewrap";
@@ -2696,6 +2726,8 @@ function skRenderDetail(det, s) {
     const box = skAnimBox(q.frames);
     html += `<div class="animgrp"><div class="ahead">
         <span class="aname">${q.name}</span>
+        ${skLayerHtml(q)}
+        <span class="muted">${q.confidence || "low"} · ${q.layer_reason || "未分类"}</span>
         <span class="muted">${q.frames.length} 帧 · 包围盒 ${box.W}×${box.H}</span></div>
       <div class="fgrid">${q.frames.map((f) => {
         const left = (-f.ax - box.minx), top = (-f.ay - box.miny);
@@ -2760,6 +2792,45 @@ async function skExport(btn) {
     out.innerHTML = `<span class="miss">导出失败：${e.message}</span>`;
   } finally {
     if (btn) { btn.disabled = false; btn.textContent = "⬇ 导出到 .exports"; }
+  }
+}
+
+async function skExportHits(btn) {
+  if (!SK.sel) return;
+  const out = $("#sk-out") || $("#sk-detail");
+  if (btn) { btn.disabled = true; btn.textContent = "导出中…"; }
+  try {
+    const d = await api("/api/skill/hits", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ job: SK.job, skill: SK.sel.id }),
+    });
+    out.innerHTML = `✅ 命中层 ${d.seqs.length} 组 / ${d.count} 帧 → <code>${d.dir}</code>` +
+      (d.seqs.length ? `<div class="muted">${d.seqs.join(" / ")}</div>`
+                     : `<div class="muted">这个技能没有命中/贴怪序列。</div>`);
+  } catch (e) {
+    out.innerHTML = `<span class="miss">导出失败：${e.message}</span>`;
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "🎯 导出命中层"; }
+  }
+}
+
+async function skScanHits(btn) {
+  const out = $("#sk-scan-result");
+  if (btn) { btn.disabled = true; btn.textContent = "扫描中…"; }
+  try {
+    const d = await api("/api/skill/hit-index", { method: "POST" });
+    out.textContent = `✅ ${d.hit_skills}/${d.skills} 个技能有命中层 → .exports/skill_layers/`;
+    if ($("#sk-detail")) {
+      $("#sk-detail").innerHTML =
+        `<div>全库扫描完成：<b>${d.hit_skills}</b> / ${d.skills} 个技能带命中/贴怪特效。</div>
+         <div class="muted" style="margin-top:5px">清单：<code>${d.csv}</code><br>JSONL：<code>${d.jsonl}</code></div>
+         <div class="muted" style="margin-top:5px">图层帧数：${Object.entries(d.by_layer || {})
+           .map(([k, v]) => `${SK_LAYER[k]?.label || k} ${v}`).join(" · ")}</div>`;
+    }
+  } catch (e) {
+    out.textContent = `扫描失败：${e.message}`;
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "📋 扫描命中技能"; }
   }
 }
 
@@ -2934,6 +3005,7 @@ const BT = {
   char: null, charSpec: null, charAct: "stand1", ci: 0,
   mob: null, mobName: "", mobAct: "stand", mobIdle: "stand", mi: 0, mobScale: 2,
   skill: null, skillName: "", skillJob: "", dmgSetId: "",
+  layerMode: "all",
   tChar: 0, tMob: 0, tAuto: 0, timers: [], busy: false,
 };
 
@@ -3065,8 +3137,10 @@ function btGeom() {
 }
 
 function btInfo() {
+  const hitN = ((BT.skill && BT.skill.manifest && BT.skill.manifest.seqs) || [])
+    .filter((q) => q.layer === "target").length;
   $("#bt-info").textContent = [
-    BT.skill ? `技能 ${BT.skillName}` : "技能（没抽到）",
+    BT.skill ? `技能 ${BT.skillName}（命中层 ${hitN}）` : "技能（没抽到）",
     BT.mob ? `怪物 ${BT.mobName}` : "",
     BT.dmgSetId ? `数字 ${BT.dmgSetId}` : "",
   ].filter(Boolean).join(" · ");
@@ -3172,10 +3246,11 @@ function btPlaySeq(q, xFn, yFn) {
     if (gen !== BT.gen || k >= q.frames.length) { img.remove(); return; }
     const f = q.frames[k++], Z = 2;
     const ax = f.ax ?? f.w / 2, ay = f.ay ?? f.h / 2;   // 锚点：默认图中心
+    const t = q.frames.length > 1 ? (k - 1) / (q.frames.length - 1) : 1;
     img.src = f.url;
     img.style.width = f.w * Z + "px"; img.style.height = f.h * Z + "px";
-    img.style.left = (xFn() - ax * Z) + "px";
-    img.style.top = (yFn() - ay * Z) + "px";
+    img.style.left = (xFn(t) - ax * Z) + "px";
+    img.style.top = (yFn(t) - ay * Z) + "px";
     setTimeout(step, f.delay > 0 ? f.delay : 120);
   };
   step();
@@ -3186,39 +3261,52 @@ function btAttack() {
   if (BT.busy || !BT.char || !BT.mob) return;
   const gen = BT.gen;
   BT.busy = true;
-  // 攻击动作：随机挑一个这套外观真的有的（stabO1/swingO1…），没有就摆 alert 架势
   const acts = [...new Set(BT.char.frames.map((f) => f.action))]
     .filter((a) => a !== "stand1" && a !== "alert");
   BT.charAct = acts.length ? acts[Math.floor(Math.random() * acts.length)] : "alert";
-  BT.ci = 0;                              // 打完一轮自动回 stand1（stepChar 的回退逻辑）
+  BT.ci = 0;
   const seqs = (BT.skill && BT.skill.manifest && BT.skill.manifest.seqs) || [];
   const playable = seqs.filter((q) => q.frames && q.frames.length);
+  const mode = BT.layerMode || "all";
+  const groups = { caster: [], projectile: [], target: [], screen: [],
+                   summon: [], tile: [], number: [], unknown: [] };
+  for (const q of playable) (groups[q.layer] || groups.unknown).push(q);
+  let longest = 0;
   let hitDelay = 650, total = 1600;
-  if (playable.length) {
-    total = Math.max(total, btPlaySeq(playable[0],   // 第一组：施法特效，放人物身上
-      () => btGeom().charX, () => btGeom().G - 85) + 300);
-    const onMob = playable.slice(1);      // 其余组：弹道/命中，叠怪物身上
-    if (onMob.length) {
-      let longest = 0;
-      onMob.forEach((q) => {
-        // 命中点跟着怪物身体中心走（按缩放后身高算），大 Boss 不再悬在半空
-        const mobMid = () => {
-          const g = btGeom();
-          const mh = BT.mob ? BT.mob.h * (BT.mobScale || 2) : 120;
-          return g.G - Math.min(mh * 0.45, 260);
-        };
-        longest = Math.max(longest, btPlaySeq(q, () => btGeom().mobX, mobMid));
-      });
-      hitDelay = Math.max(300, longest * 0.45);
-      total = Math.max(total, longest + 300);
+  const play = (list, xFn, yFn) => {
+    for (const q of list) longest = Math.max(longest, btPlaySeq(q, xFn, yFn));
+  };
+  if (mode !== "none") {
+    const g = btGeom();
+    const charY = () => g.G - 85;
+    const mobMid = () => g.G - Math.min((BT.mob.h * (BT.mobScale || 2)) * 0.45, 260);
+    const keep = (q) => mode === "all" || q.layer === "target";
+    if (mode === "all") {
+      play(groups.caster, () => g.charX, charY);
+      play(groups.unknown, () => g.charX, charY);
+      play(groups.number, () => g.mobX, () => mobMid() - 70);
+      play(groups.summon, () => g.charX + 90, charY);
+      play(groups.tile, () => g.mobX, () => g.G - 8);
+      play(groups.screen, () => g.W / 2, () => g.G * 0.45);
+      play(groups.projectile,
+        (t) => g.charX + (g.mobX - g.charX) * Math.min(1, t * 1.15),
+        (t) => (charY() + mobMid()) / 2 - 40 * Math.sin(Math.PI * t));
     }
+    // 目标层：YOLO 最关心的部分，永远贴在怪物身体中心。
+    play(groups.target.filter(keep), () => g.mobX, mobMid);
+    if (mode === "hits" && groups.target.some(keep)) {
+      hitDelay = Math.max(280, Math.round(longest * 0.25));
+    } else if (longest) {
+      hitDelay = Math.max(300, Math.round(longest * 0.45));
+    }
+    total = Math.max(total, longest + 300);
   }
   BT.timers.push(setTimeout(() => {
     if (gen !== BT.gen) return;
     const anims = BT.mob.anims || {};
-    if (anims.hit1 || anims.hit2) {       // 受击动作一轮，打完自动回 stand
-      BT.mobAct = anims.hit1 ? "hit1" : "hit2"; BT.mi = 0;
-    }
+    const hitAct = ["hit1", "hit2", "hit", ...Object.keys(anims).filter((a) => a.startsWith("hit"))]
+      .find((a) => anims[a]);
+    if (hitAct) { BT.mobAct = hitAct; BT.mi = 0; }
     btSpawnDamage();
   }, hitDelay));
   BT.timers.push(setTimeout(() => { if (gen === BT.gen) BT.busy = false; }, total));
@@ -3268,6 +3356,10 @@ function btAuto() {
   if (cb && cb.checked) BT.tAuto = setInterval(btAttack, 4800);
 }
 
+const btLayerSel = $("#bt-layer");
+if (btLayerSel) btLayerSel.onchange = () => { BT.layerMode = btLayerSel.value || "all"; };
+$("#sk-export-hits").onclick = (e) => skExportHits(e.currentTarget);
+$("#sk-scan").onclick = (e) => skScanHits(e.currentTarget);
 $("#bt-roll").onclick = btRoll;
 $("#bt-atk").onclick = btAttack;
 $("#bt-auto").onchange = btAuto;
@@ -4919,7 +5011,7 @@ function yoloAllMobMaps(cls = CLSMODE) {
 
 /* ---- 导出设置（⚙ 弹层）：全量导出的参数，改完即存 localStorage ---- */
 const YLCFG = { lay: 2, maxv: 32, valv: 8, size: "1366x768", workers: 4, zip: true, awake: true,
-                mob: true, boss: true, drop: true, player: true };
+                mob: true, boss: true, drop: true, player: true, skillhit: false };
 const YLCFG_KEY = "wz-yl-cfg-v1";
 
 /* 所选分辨率的 [宽, 高]（如 "736x736" → [736, 736]） */
@@ -4938,7 +5030,8 @@ function ylCfgSum() {
     + ` · ${YLCFG.workers} 线程并发 · 验证集 ${YLCFG.valv || "不限"} 窗/布局`
     + ` · 类别：${cls.join(" / ") || "无"} · 训练集全进 train`
     + (YLCFG.zip ? " · 边导出边打包 ZIP" : "")
-    + (YLCFG.awake ? " · 防休眠" : "");
+    + (YLCFG.awake ? " · 防休眠" : "")
+    + (YLCFG.skillhit ? " · 命中特效（低阶技能优先）" : "");
 }
 
 function ylCfgSave() {
@@ -4948,7 +5041,7 @@ function ylCfgSave() {
   YLCFG.valv = Math.max(0, Math.min(64, parseInt($("#yl-cfg-valv").value, 10) || 0));
   YLCFG.workers = Math.max(1, Math.min(16, parseInt($("#yl-cfg-workers").value, 10) || 4));
   YLCFG.size = $("#yl-cfg-size").value || "1366x768";
-  for (const k of ["mob", "boss", "drop", "player"])
+  for (const k of ["mob", "boss", "drop", "player", "skillhit"])
     YLCFG[k] = $("#yl-cfg-" + k).checked;
   YLCFG.zip = $("#yl-cfg-zip").checked;
   YLCFG.awake = $("#yl-cfg-awake").checked;
@@ -4982,7 +5075,7 @@ function ylCfgLoad() {
     szSel.value = "1366x768";
     YLCFG.size = "1366x768";
   }
-  for (const k of ["mob", "boss", "drop", "player"])
+  for (const k of ["mob", "boss", "drop", "player", "skillhit"])
     $("#yl-cfg-" + k).checked = YLCFG[k];
   $("#yl-cfg-zip").checked = YLCFG.zip;
   $("#yl-cfg-awake").checked = YLCFG.awake;
@@ -5354,6 +5447,7 @@ async function yoloStart() {
       val_views: YLCFG.valv,
       workers: YLCFG.workers, auto_zip: YLCFG.zip, keepawake: YLCFG.awake,
       mob: YLCFG.mob, boss: YLCFG.boss, drop: YLCFG.drop, player: YLCFG.player,
+      skill_hit: YLCFG.skillhit,
     };
     // 当前地图手动精调过窗口 → 这张图按你摆的位置导，其余图自动采样
     if (mapRef && YL.win.length && YL.mapid === String(mapRef.id))
@@ -5377,7 +5471,8 @@ $("#yl-cfg-btn").onclick = (e) => {
   if (!pop.hidden) ylCfgLoad();          // 每次打开回填当前设置
 };
 for (const id of ["yl-cfg-lay", "yl-cfg-maxv", "yl-cfg-valv", "yl-cfg-workers", "yl-cfg-size", "yl-cfg-mob",
-                  "yl-cfg-boss", "yl-cfg-drop", "yl-cfg-player", "yl-cfg-zip", "yl-cfg-awake"]) {
+                  "yl-cfg-boss", "yl-cfg-drop", "yl-cfg-player", "yl-cfg-skillhit",
+                  "yl-cfg-zip", "yl-cfg-awake"]) {
   const el = $("#" + id);
   el.onchange = ylCfgSave;
   if (el.type === "text") el.onblur = ylCfgSave;

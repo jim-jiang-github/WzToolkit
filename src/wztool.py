@@ -47,7 +47,7 @@ import sys
 import threading
 import time
 import zipfile
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -4623,6 +4623,57 @@ def _strip_noise_anims(anims: dict) -> dict:
             out[act] = good
     return out
 
+# 技能特效图层分类 -----------------------------------------------------------
+# Skill.nx 的序列名有官方约定：hit=命中目标、affected=目标身上的状态、ball=弹道、
+# effect/prepare/keydown/special=本体施法、screen=全屏、summon=召唤物、tile=地面。
+# 这里只按节点名做静态归类，confidence 明确写出来，浏览器端按 category 上色/摆位。
+_SKILL_LAYER_LABELS = {
+    "target": "命中/贴怪", "projectile": "弹道", "caster": "施法本体",
+    "screen": "全屏", "summon": "召唤物", "tile": "地面/区域",
+    "number": "数字/文字", "unknown": "未分类",
+}
+_SKILL_SUFFIX = r"(?:\d+(?:[_/\-].*)?|[_/\-].*)?"
+_SKILL_TARGET_RE = re.compile(
+    r"^(?:special)?(?:affected|effected)" + _SKILL_SUFFIX + r"$", re.I)
+_SKILL_HIT_RE = re.compile(r"^hit" + _SKILL_SUFFIX + r"$", re.I)
+_SKILL_MOB_RE = re.compile(r"^mob" + _SKILL_SUFFIX + r"$", re.I)
+_SKILL_NUMBER_RE = re.compile(r"^numbers?" + _SKILL_SUFFIX + r"$", re.I)
+_SKILL_PROJ_RE = re.compile(
+    r"^(?:flip)?ball" + _SKILL_SUFFIX + r"$|^shootobj(?:[_/\-].*)?$", re.I)
+_SKILL_CASTER_RE = re.compile(
+    r"^(?:effect|effectcash|prepare|keydown(?:end)?|repeat|special|rusheffect|"
+    r"customeffect|loop(?:eff)?|start|end|finish|mode|action|state|"
+    r"effect_ple|effect_t|effect_f|effect_summon)" + _SKILL_SUFFIX + r"$", re.I)
+
+
+def _skill_seq_layer(name: str) -> dict:
+    """把一个特效序列名归到可视化图层，带置信度和原因（不改原始 manifest）。"""
+    raw = (name or "").strip()
+    n = raw.replace("\\", "/").lower()
+    base = n.split("/", 1)[0]
+    if _SKILL_HIT_RE.match(n):
+        layer, conf, why = "target", "high", "节点名 hit：命中瞬间贴在目标身上"
+    elif _SKILL_TARGET_RE.match(n):
+        layer, conf, why = "target", "high", "节点名 affected/specialAffected：目标状态或残留特效"
+    elif _SKILL_MOB_RE.match(n):
+        layer, conf, why = "target", "medium", "节点名 mob：通常贴在目标怪身上"
+    elif _SKILL_NUMBER_RE.match(n):
+        layer, conf, why = "number", "high", "节点名 number：浮动数字/文字"
+    elif _SKILL_PROJ_RE.match(n):
+        layer, conf, why = "projectile", "high", "节点名 ball/flipBall：飞行弹道"
+    elif base.startswith("summon"):
+        layer, conf, why = "summon", "high", "节点名 summon：召唤物自身动画"
+    elif base.startswith("tile") or n in ("cdoor", "mdoor", "sdoor", "tdoor"):
+        layer, conf, why = "tile", "medium", "节点名 tile/door：地面或区域布置"
+    elif base.startswith("screen") or n.startswith("screen_"):
+        layer, conf, why = "screen", "high", "节点名 screen：全屏或大范围特效"
+    elif _SKILL_CASTER_RE.match(n):
+        layer, conf, why = "caster", "medium", "节点名属于施法/循环/前摇后摇，通常挂在人物或场景锚点"
+    else:
+        layer, conf, why = "unknown", "low", "节点名不在已知约定里，按施法层兜底显示"
+    return {"layer": layer, "layer_label": _SKILL_LAYER_LABELS[layer],
+            "confidence": conf, "layer_reason": why}
+
 
 def c_skill_jobs() -> dict:
     """技能职业卷列表：{jobs:[{id,skills}]}（按 mtime 缓存）。"""
@@ -4675,6 +4726,15 @@ def c_skill_export(job: str, skill: str) -> dict:
     if not mf.exists():
         raise CliError("这个技能没有任何特效帧", 1)
     man = json.loads(mf.read_text(encoding="utf-8"))
+    # 旧缓存没有等级字段；从技能列表补回，避免升级后必须清空 .cache/skill 才能生效。
+    try:
+        for item in c_skill_list(job).get("items") or []:
+            if str(item.get("id") or "") == skill:
+                man["level"] = _skill_hit_int(item.get("level"))
+                man["req_level"] = _skill_hit_int(item.get("req_level"))
+                break
+    except Exception:                     # noqa: BLE001 - 等级元数据可选，不阻断导出
+        pass
     # 剔除国服加密位图的噪点帧（判定结果缓存到 _noise.json，manifest 没变不重算；
     # v3 = 判据修正版（小物件/渐隐帧守卫），旧结论全部作废重算）
     bad: set[str] = set()
@@ -4712,6 +4772,9 @@ def c_skill_export(job: str, skill: str) -> dict:
             fr["url"] = "/preview/skill/" + job + "/" + skill + "/" + fr["img"]
     for i, ic in enumerate(man.get("icons") or []):
         man["icons"][i] = "/preview/skill/" + job + "/" + skill + "/" + ic
+    # 给每条序列补图层标注。分类只依赖节点名，不改动 nxskill 导出的原始 PNG。
+    for seq in man.get("seqs") or []:
+        seq.update(_skill_seq_layer(seq.get("name") or ""))
     return {"job": job, "id": skill, "dir": str(outdir), "manifest": man}
 
 
@@ -4730,6 +4793,97 @@ def c_skill_export_to(job: str, skill: str) -> dict:
             (outdir / p.name).write_bytes(p.read_bytes())
             files.append(p.name)
     return {"dir": str(outdir), "count": len(files), "files": files}
+
+
+def c_skill_export_hits(job: str, skill: str) -> dict:
+    """只导出某个技能里贴目标/命中层的帧，供 YOLO 做「怪物受击」对照素材。"""
+    res = c_skill_export(job, skill)
+    seqs = [q for q in (res["manifest"].get("seqs") or [])
+            if q.get("layer") == "target" and q.get("frames")]
+    outdir = EXPORTS / "skill_hits" / res["job"] / res["id"]
+    if outdir.exists():
+        drop_dir(outdir)
+    outdir.mkdir(parents=True, exist_ok=True)
+    files: list[str] = []
+    src_root = Path(res["dir"])
+    for seq in seqs:
+        for fr in seq["frames"]:
+            src = src_root / fr["img"]
+            if not src.is_file():
+                continue
+            dst = outdir / fr["img"]
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(src.read_bytes())
+            files.append(fr["img"])
+    man = {k: v for k, v in res["manifest"].items() if k not in ("seqs", "icons")}
+    man["seqs"] = seqs
+    man["hit_only"] = True
+    (outdir / "manifest.json").write_text(
+        json.dumps(man, ensure_ascii=False, indent=1), encoding="utf-8")
+    return {"dir": str(outdir), "count": len(files), "files": files,
+            "seqs": [q["name"] for q in seqs]}
+
+
+def c_skill_hit_index() -> dict:
+    """扫描全部技能，列出带贴怪/命中特效的技能，直接写到 .exports/skill_layers/。"""
+    sk = _skill_nx()
+    outdir = EXPORTS / "skill_layers"
+    jobs_out = _run(["nxskill", "jobs"], sk.parent, timeout=300)
+    p = jobs_out.find("{")
+    jobs = (json.loads(jobs_out[p:]).get("jobs") if p >= 0 else []) or []
+    rows: list[dict] = []
+    by_layer: Counter = Counter()
+    n_skills = 0
+    for job in jobs:
+        jid = str(job.get("id") or "")
+        if not str(job.get("skills") or 0).isdigit() or int(job["skills"]) <= 0:
+            continue
+        out = _run(["nxskill", "list", jid], sk.parent, timeout=300)
+        i = out.find("{")
+        if i < 0:
+            continue
+        try:
+            items = (json.loads(out[i:]).get("items") or [])
+        except Exception:                       # noqa: BLE001 - 单个职业卷坏了跳过
+            continue
+        for it in items:
+            n_skills += 1
+            effects = [str(x) for x in (it.get("effects") or [])]
+            tags = [_skill_seq_layer(e) for e in effects]
+            for t in tags:
+                by_layer[t["layer"]] += 1
+            targets = [e for e, t in zip(effects, tags) if t["layer"] == "target"]
+            if not targets:
+                continue
+            rows.append({"job": jid, "id": str(it.get("id") or ""),
+                         "name": str(it.get("name") or ""),
+                         "level": int(it.get("level") or 0),
+                         "req_level": int(it.get("req_level") or 0),
+                         "target_effects": targets, "all_effects": effects})
+
+    outdir.mkdir(parents=True, exist_ok=True)
+    jsonl = outdir / "hit_skills.jsonl"
+    csv_path = outdir / "hit_skills.csv"
+    with jsonl.open("w", encoding="utf-8") as fh:
+        for row in rows:
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    with csv_path.open("w", encoding="utf-8-sig", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["job", "skill_id", "name", "level", "req_level",
+                    "target_effects", "all_effects"])
+        for row in rows:
+            w.writerow([row["job"], row["id"], row["name"], row["level"],
+                        row["req_level"], " ".join(row["target_effects"]),
+                        " ".join(row["all_effects"])])
+    summary = {"skills": n_skills, "hit_skills": len(rows),
+               "by_layer": dict(by_layer),
+               "files": [str(jsonl), str(csv_path)]}
+    (outdir / "summary.json").write_text(
+        json.dumps(summary, ensure_ascii=False, indent=1), encoding="utf-8")
+    return {"dir": str(outdir), "skills": n_skills, "hit_skills": len(rows),
+            "by_layer": dict(by_layer), "sample": rows[:20],
+            "jsonl": str(outdir / "hit_skills.jsonl"),
+            "csv": str(outdir / "hit_skills.csv")}
 
 
 # 伤害数字库（Effect/BasicEff.img 里的 No* 数字集） ----------------------------
@@ -4970,6 +5124,174 @@ def c_dmg_export_to(set_id: str) -> dict:
 _FRAME_PIX: OrderedDict = OrderedDict()      # (ws, kind) -> (正向帧表, 镜像帧表)
 _FRAME_PIX_CAP = 40                          # 最多缓存 40 种怪的解码帧（LRU）
 
+# YOLO hit-effect pool: read target-layer frames from .exports/skill_hits.
+# Decode lazily with a small LRU so export startup stays cheap.
+_SKILL_HIT_PIX: OrderedDict = OrderedDict()
+_SKILL_HIT_PIX_CAP = 32
+_SKILL_HIT_POOL_CACHE: dict | None = None
+
+
+def _skill_hit_int(value) -> int:
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _skill_hit_level_info(man: dict) -> tuple[int, str]:
+    """Return an explicit level when available, else an order-based fallback."""
+    req_level = _skill_hit_int(man.get("req_level"))
+    if req_level > 0:
+        return req_level, "req_level"
+    max_level = _skill_hit_int(man.get("level"))
+    if max_level > 0:
+        return max_level, "max_level"
+    return 0, "skill_order"
+
+
+# 经典低阶技能：客户端视觉数据没有等级字段时，这些常见技能应比冷门高阶技能
+# 明显更常出现。多帧技能仍只按技能抽一次，不会因为帧多获得额外概率。
+_SKILL_HIT_CLASSIC_WEIGHTS = {
+    "80003294": 3.0,             # 魔法双击
+    "80001661": 3.0,             # 魔法双击（旧资源变体）
+    "1001005": 2.0,              # 群体攻击
+    "2001008": 2.0,              # 魔法弹
+}
+
+
+def _skill_hit_weights(pool: list[dict]) -> None:
+    """Weight lower skills higher without letting frame count amplify a skill.
+
+    Skill-level metadata takes precedence. ChinaMS's visual Skill.nx currently
+    omits level/reqLevel nodes, so unknown skills fall back to job-volume and
+    skill-id order: earlier skills get weights from 1.0 down to 0.2.
+    """
+    fallback = sorted({
+        (str(row.get("job") or ""), str(row.get("skill") or ""))
+        for row in pool if row.get("level_source") == "skill_order"
+    }, key=lambda key: (_skill_hit_int(key[0]), _skill_hit_int(key[1]), key[0], key[1]))
+    fallback_weight: dict[tuple[str, str], float] = {}
+    if fallback:
+        denom = max(1, len(fallback) - 1)
+        for rank, key in enumerate(fallback):
+            fallback_weight[key] = 1.0 - 0.8 * rank / denom
+    for row in pool:
+        source = str(row.get("level_source") or "skill_order")
+        level = _skill_hit_int(row.get("level"))
+        if source in ("req_level", "max_level") and level > 0:
+            row["weight"] = 1.0 / math.sqrt(level)
+        else:
+            key = (str(row.get("job") or ""), str(row.get("skill") or ""))
+            row["weight"] = fallback_weight.get(key, 1.0)
+        classic = _SKILL_HIT_CLASSIC_WEIGHTS.get(str(row.get("skill") or ""), 0.0)
+        if classic:
+            row["weight"] = max(row["weight"], classic)
+
+
+def _skill_hit_pool_load(force: bool = False) -> list[dict]:
+    """Collect target-layer frames and assign one low-level-biased weight per skill."""
+    global _SKILL_HIT_POOL_CACHE
+    roots = [EXPORTS / "skill_hits", EXPORTS / "skills"]
+    manifests: list[Path] = []
+    for root in roots:
+        if root.exists():
+            manifests.extend(sorted(root.glob("*/*/manifest.json")))
+    sig = tuple((str(p), p.stat().st_mtime_ns, p.stat().st_size) for p in manifests)
+    cached = _SKILL_HIT_POOL_CACHE
+    if not force and cached and cached.get("sig") == sig:
+        return cached["pool"]
+    pool: list[dict] = []
+    seen: set[tuple[str, str, str, str]] = set()
+    for mf in manifests:
+        try:
+            man = json.loads(mf.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        job = str(man.get("job") or mf.parent.parent.name)
+        sid = str(man.get("id") or mf.parent.name)
+        skill_name = str(man.get("name") or "")
+        level, level_source = _skill_hit_level_info(man)
+        for qi, seq in enumerate(man.get("seqs") or []):
+            layer = seq.get("layer")
+            if not layer:
+                layer = _skill_seq_layer(str(seq.get("name") or ""))["layer"]
+            if layer != "target":
+                continue
+            sname = str(seq.get("name") or f"seq{qi}")
+            for fi, fr in enumerate(seq.get("frames") or []):
+                img = str(fr.get("img") or "")
+                key = (job, sid, img, sname)
+                if not img or key in seen:
+                    continue
+                p = mf.parent / img
+                if not p.is_file():
+                    continue
+                w = max(1, int(fr.get("w") or 1))
+                h = max(1, int(fr.get("h") or 1))
+                ax, ay = fr.get("ax"), fr.get("ay")
+                if not ax and not ay:
+                    ax, ay = w / 2, h / 2
+                ax, ay = float(ax), float(ay)
+                seen.add(key)
+                pool.append({"path": str(p), "job": job, "skill": sid,
+                             "skill_name": skill_name,
+                             "seq": sname, "frame": fi,
+                             "level": level, "level_source": level_source,
+                             "w": w, "h": h, "ax": ax, "ay": ay})
+    _skill_hit_weights(pool)
+    with _MEMO_LOCK:
+        _SKILL_HIT_POOL_CACHE = {"sig": sig, "pool": pool}
+    return pool
+
+def _skill_hit_pix(path: str):
+    from PIL import Image
+    with _MEMO_LOCK:
+        hit = _SKILL_HIT_PIX.get(path)
+        if hit is not None:
+            _SKILL_HIT_PIX.move_to_end(path)
+            return hit
+    img = Image.open(path).convert("RGBA")
+    with _MEMO_LOCK:
+        _SKILL_HIT_PIX[path] = img
+        while len(_SKILL_HIT_PIX) > _SKILL_HIT_PIX_CAP:
+            _SKILL_HIT_PIX.popitem(last=False)
+    return img
+
+
+def _overlay_skill_hits(im, places: list[dict], seed: str, pool: list[dict]) -> None:
+    """Sample a skill by level weight, then one frame from that skill."""
+    from PIL import Image
+    if not pool or not places:
+        return
+    rng = random.Random(seed)
+    resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS",
+                       getattr(Image, "LANCZOS", 3))
+    by_skill: dict[tuple[str, str], list[dict]] = {}
+    for row in pool:
+        by_skill.setdefault((str(row.get("job") or ""), str(row.get("skill") or "")), []).append(row)
+    skill_keys = list(by_skill)
+    skill_weights = [max(1e-9, float(by_skill[key][0].get("weight") or 1.0))
+                     for key in skill_keys]
+    for place in places:
+        chosen = rng.choices(skill_keys, weights=skill_weights, k=1)[0]
+        pick = rng.choice(by_skill[chosen])
+        try:
+            src = _skill_hit_pix(pick["path"])
+        except Exception:
+            continue
+        side = max(pick["w"], pick["h"], src.width, src.height, 1)
+        scale = max(0.12, min(1.5, max(place["w"], place["h"], 1) * 2.0 / side))
+        sw, sh = max(1, round(src.width * scale)), max(1, round(src.height * scale))
+        fx = src.resize((sw, sh), resample) if (sw, sh) != src.size else src
+        cx = place["x"] + place["w"] / 2
+        cy = place["y"] + place["h"] * 0.45
+        im.alpha_composite(fx, (round(cx - pick["ax"] * scale),
+                                round(cy - pick["ay"] * scale)))
+        place.update(skill=pick.get("skill") or "",
+                     skill_name=pick.get("skill_name") or "",
+                     skill_level=pick.get("level") or 0,
+                     skill_level_source=pick.get("level_source") or "")
+
 
 def _mob_frame_pix(ws: Path, kind: str) -> tuple:
     """一种怪的全部动画帧解码成 PIL（正向 + 左右镜像），LRU 缓存。
@@ -5000,7 +5322,8 @@ def _mob_frame_pix(ws: Path, kind: str) -> tuple:
 
 
 def _composite_mobs(ws: Path, outdir: Path | None, mj: dict, base_png, seed: str,
-                    density: int = 1, no_bg: bool = False):
+                    density: int = 1, no_bg: bool = False,
+                    skill_hits: bool = False, hit_pool: list[dict] | None = None):
     """把这张图的怪随机贴到地面上，产出 preview_mobs.png（脚底落在 foothold 地面）。
 
     base_png 可以是路径，也可以直接是 PIL Image（YOLO 训练集批量合成用：
@@ -5027,7 +5350,8 @@ def _composite_mobs(ws: Path, outdir: Path | None, mj: dict, base_png, seed: str
                 if meta.get(str(l.get("id", "")).lstrip("0"), {})
                 .get("tier", "normal") != "big"]
     if not life:
-        return (base_png if outdir is None else None), []
+        base = base_png if outdir is None else None
+        return base, []
     R = _render_mod()
     minx, miny, bw, bh = R.map_bounds(mj)
     minx -= 40; miny -= 40; bw += 80; bh += 80
@@ -5044,6 +5368,9 @@ def _composite_mobs(ws: Path, outdir: Path | None, mj: dict, base_png, seed: str
     im = (base_png if isinstance(base_png, Image.Image)
           else Image.open(base_png).convert("RGBA"))
     rng = random.Random(f"{seed}:d{density}")
+    hit_pool = hit_pool if skill_hits else None
+    hitrng = random.Random(f"{seed}:hitrng") if hit_pool else None
+    hit_places: list[dict] = []
     keys = list(frames)
     fhs = [(float(f["x1"]), float(f["y1"]), float(f["x2"]), float(f["y2"]))
            for f in mj.get("foothold", [])]
@@ -5081,14 +5408,19 @@ def _composite_mobs(ws: Path, outdir: Path | None, mj: dict, base_png, seed: str
             # 随机动作状态：按 ACT_WEIGHTS 加权抽（站/走/飞多，攻击次之，
             # 受击/死亡/跳跃少），再在动作里随机抽一帧
             acts = list(anim)
-            tot = sum(_act_weight(a) for a in acts)
-            r = rng.random() * tot
-            act = acts[-1]
-            for a in acts:
-                r -= _act_weight(a)
-                if r <= 0:
-                    act = a
-                    break
+            want_hit = bool(hit_pool and hitrng.random() < 0.45)
+            hit_acts = [a for a in acts if a.lower().startswith("hit")] if want_hit else []
+            if hit_acts:
+                act = sorted(hit_acts, key=lambda a: (a != "hit", a))[0]
+            else:
+                tot = sum(_act_weight(a) for a in acts)
+                r = rng.random() * tot
+                act = acts[-1]
+                for a in acts:
+                    r -= _act_weight(a)
+                    if r <= 0:
+                        act = a
+                        break
             img, ox, oy = rng.choice(anim[act])
             x = rng.uniform(lo, hi)
             gy = _ground(x, base_y)
@@ -5100,9 +5432,14 @@ def _composite_mobs(ws: Path, outdir: Path | None, mj: dict, base_png, seed: str
             px = (x - minx) * s - ox
             py = (gy - miny) * s - oy
             im.alpha_composite(img, (round(px), round(py)))
-            places.append({"kind": kind, "state": act,
-                           "x": round(px), "y": round(py),
-                           "w": img.width, "h": img.height})
+            place = {"kind": kind, "state": act, "hit": bool(want_hit),
+                     "x": round(px), "y": round(py),
+                     "w": img.width, "h": img.height}
+            places.append(place)
+            if want_hit:
+                hit_places.append(place)
+    if hit_places:
+        _overlay_skill_hits(im, hit_places, f"{seed}:skillhits", hit_pool)
     if outdir is None:                     # YOLO 批量合成：不落盘，直接返回图
         return im, places
     out = outdir / ("preview_mobs_nobg.png" if no_bg else "preview_mobs.png")
@@ -5364,7 +5701,10 @@ def c_char_players() -> dict:
 
 
 def _composite_players(outdir: Path | None, mj: dict, base_png, seed: str,
-                       no_bg: bool = False, pool: list | None = None):
+                       no_bg: bool = False, pool: list | None = None,
+                       pets: bool = False, pet_pool: list | None = None,
+                       player_range: tuple[int, int] | None = None,
+                       with_pet_boxes: bool = False):
     """把 0~5 个随机玩家贴到地面上，产出 preview_players.png。
 
     外观/名字/站位全部由 seed 决定（同 seed 同布局，与 _composite_mobs 同款）：
@@ -5378,6 +5718,12 @@ def _composite_players(outdir: Path | None, mj: dict, base_png, seed: str,
     现成 PNG，跳过 nxchar dump（单窗口 888ms → ~1ms）。pool=None 时自动探测，
     没建好就回退到原来的「每窗口现渲一套」，页面叠加层不受影响。
 
+     pets=True (2026-12-12): YOLO only. Each window gets 0-10 random players
+     when player_range=(0, 10) is passed, and each player carries 1-3 random
+     pets from .exports/pets. Pets use a separate rng. They draw after all
+     players as part of the player's appearance.
+
+
     ⚠ seed 语义：池模式相对「池化之前」的旧导出是有意的变化——外观从
     「按窗口 seed 现生成」变成「按 seed 从固定池里挑」。选池用独立 rng，
     主 rng 只消耗在玩家数/镜像/站位上，所以同 seed 的玩家数不变、池大小
@@ -5390,7 +5736,8 @@ def _composite_players(outdir: Path | None, mj: dict, base_png, seed: str,
     fhs = [(float(f["x1"]), float(f["y1"]), float(f["x2"]), float(f["y2"]))
            for f in mj.get("foothold", [])]
     if not fhs:
-        return (base_png if outdir is None else None), []
+        base = base_png if outdir is None else None
+        return (base, [], []) if with_pet_boxes else (base, [])
     R = _render_mod()
     bx, by, bw, bh = R.map_bounds(mj)
     minx, miny = bx - 40, by - 40
@@ -5400,13 +5747,62 @@ def _composite_players(outdir: Path | None, mj: dict, base_png, seed: str,
     # 池模式：选哪套/哪帧交给独立 rng，主 rng 的消耗序列只由玩家数与站位
     # 决定 → 池大小/池内容变了也不会让同 seed 的框漂移；无池旧路径不变。
     look_rng = random.Random(f"{seed}:players:look") if pool else None
+    pet_rng = random.Random(f"{seed}:players:pets") if pets else None
+    if pets and pet_pool is None:
+        pet_pool = _yolo_pet_pool_load()
+
     try:                                       # 客户端字体是 12px 宋体位图字
         f = ImageFont.truetype("C:/Windows/Fonts/simsun.ttc", 12)
     except Exception:                          # noqa: BLE001
         f = None
     places: list[dict] = []
     tags: list[tuple[int, int, str]] = []
-    for _ in range(rng.randint(0, 5)):
+    pet_draws: list = []
+    pet_boxes: list[tuple[int, int, int, int]] = []
+    pet_places: list[dict] = []
+
+    def _pet_box_blocker(box: tuple[int, int, int, int]):
+        left, top, right, bottom = box
+        for other in pet_boxes:
+            ol, ot, o_right, ob = other
+            if not (right + 4 <= ol or left >= o_right + 4 or
+                    bottom + 4 <= ot or top >= ob + 4):
+                return other
+        return None
+
+    def _foothold_y(fh: tuple[float, float, float, float], wx: float) -> float:
+        fx1, fy1, fx2, fy2 = fh
+        return fy1 + (fy2 - fy1) * (wx - fx1) / (fx2 - fx1)
+
+    def _pet_landings(desired_center: float, player_x: float, player_y: float,
+                      side: int, min_offset: float) -> list[tuple[float, float, float]]:
+        """Closest ground points on the player's level, ahead of the player."""
+        out: list[tuple[float, float, float, float]] = []
+        for fh in fhs:
+            fx1, _fy1, fx2, _fy2 = fh
+            lo, hi = (fx1, fx2) if fx1 <= fx2 else (fx2, fx1)
+            if hi <= lo:
+                continue
+            margin = min(6.0, (hi - lo) / 3)
+            start, end = lo + margin, hi - margin
+            if start > end:
+                start = end = (lo + hi) / 2
+            if side > 0:
+                cand = min(max(desired_center, start), end)
+                if cand - player_x < min_offset:
+                    continue
+            else:
+                cand = max(min(desired_center, end), start)
+                if player_x - cand < min_offset:
+                    continue
+            wy = _foothold_y(fh, cand)
+            if abs(wy - player_y) > 48:
+                continue
+            out.append((abs(wy - player_y), abs(cand - desired_center), cand, wy))
+        out.sort(key=lambda row: (row[0], row[1]))
+        return [(shift, cx, wy) for _dy, shift, cx, wy in out[:12]]
+    lo_n, hi_n = player_range if player_range is not None else (0, 5)
+    for _ in range(rng.randint(lo_n, hi_n)):
         if pool:
             # 建库产物：seed 决定选哪套 + 哪帧，只读现成 PNG（无 nxchar / 无渲染）
             ent = look_rng.choice(pool)
@@ -5441,13 +5837,78 @@ def _composite_players(outdir: Path | None, mj: dict, base_png, seed: str,
                 or px > im.width + img.width or py > im.height + img.height:
             continue
         im.alpha_composite(img, (px, py))
+        # YOLO only: 1-3 random pets per player. Their own rng keeps player
+        # placement stable; visible gaps are 0.5-1.5 body widths ahead.
+        # Pet anchors snap to a real foothold ahead of the player, so a pet
+        # never hangs in the air past the edge of the player's platform. If a
+        # landing would cover another pet, the next nearby foothold is tried.
+        if pets and pet_pool and pet_rng is not None:
+            n_pets = min(len(pet_pool), pet_rng.randint(1, 3))
+            chosen_pets: list = []
+            units = [0.5, 1.0, 1.5]
+            pet_rng.shuffle(units)
+            for _try in range(n_pets * 4):
+                if len(chosen_pets) >= n_pets:
+                    break
+                pet = _pet_pick(pet_pool, pet_rng)
+                if pet is None or pet in chosen_pets:
+                    continue
+                chosen_pets.append(pet)
+                idx = len(chosen_pets) - 1
+                pfr = pet_rng.choice(pet["frames"])
+                try:
+                    raw_pet = Image.open(pfr["path"]).convert("RGBA")
+                except Exception:              # noqa: BLE001 - skip broken frame
+                    continue
+                preferred = -1 if flip else 1
+                gap = max(8, units[idx] * YOLO_PET_BODY_PX
+                          + pet_rng.randint(-4, 4))
+                min_offset = (img.width + raw_pet.width) / 2 + 8
+                for side in (preferred, -preferred):
+                    pimg = (raw_pet.transpose(Image.FLIP_LEFT_RIGHT)
+                            if side < 0 else raw_pet)
+                    pox = (pimg.width - pfr["ox"] if side < 0
+                           else pfr["ox"])
+                    placed = False
+                    for _ in range(8):
+                        desired = x + side * (gap + (img.width + pimg.width) // 2)
+                        for shift, wx, wy in _pet_landings(
+                                desired, x, gy, side, min_offset):
+                            if shift > 180:
+                                continue
+                            ppx = round(wx - minx - pox)
+                            ppy = round(wy - miny - pfr["oy"])
+                            if not (-pimg.width <= ppx <= im.width + pimg.width
+                                    and -pimg.height <= ppy <= im.height + pimg.height):
+                                continue
+                            box = (ppx, ppy, ppx + pimg.width, ppy + pimg.height)
+                            if _pet_box_blocker(box) is not None:
+                                continue
+                            pet_draws.append((pimg, ppx, ppy))
+                            pet_boxes.append(box)
+                            pet_places.append({
+                                "id": pet.get("id", ""),
+                                "name": pet.get("name", ""),
+                                "x": ppx, "y": ppy,
+                                "w": pimg.width, "h": pimg.height
+                            })
+                            placed = True
+                            break
+                        if placed:
+                            break
+                        gap += 12
+                    if placed:
+                        break
         # 名字条顶边 = 立绘底边（鞋底）下方 2px —— 真机名字条贴在脚下、不压鞋
         # （2026-11-16 对照真机截图修正：原先 -2 压住鞋底，有交集）
         tags.append((px + img.width // 2, py + img.height + 2, look["name"]))
         places.append({"name": look["name"], "x": px, "y": py,
                        "w": img.width, "h": img.height})
+    # Pets go on top of every player, so no later player can cover a companion.
+    for pimg, ppx, ppy in pet_draws:
+        im.alpha_composite(pimg, (ppx, ppy))
     if not places:
-        return im, []
+        return (im, [], []) if with_pet_boxes else (im, [])
     if f is not None and tags:
         # 客户端 NAMETAG 背板 = 黑 60% 半透明圆角小条（GraphicsGL.cpp:976）。
         # ImageDraw 直接写像素不混合，背板和文字都画在独立图层上再一次性
@@ -5462,10 +5923,10 @@ def _composite_players(outdir: Path | None, mj: dict, base_png, seed: str,
                     stroke_width=1, stroke_fill=(0, 0, 0, 255), anchor="ma")
         im.alpha_composite(tag_layer)
     if outdir is None:
-        return im, places
+        return (im, places, pet_places) if with_pet_boxes else (im, places)
     out = outdir / ("preview_players_nobg.png" if no_bg else "preview_players.png")
     (im if no_bg else im.convert("RGB")).save(out)
-    return out, places
+    return (out, places, pet_places) if with_pet_boxes else (out, places)
 
 
 # ── 玩家外观池（建库产物，2026-11-18）────────────────────────────────────
@@ -5591,6 +6052,147 @@ def _player_pool_load() -> list:
         _PPOOL_MEMO = (mt, items)
     return items
 
+
+PET_YOLO_DIR = EXPORTS / "pets"
+YOLO_PET_BODY_PX = 52
+_PET_YOLO_LOCK = threading.Lock()
+_PET_YOLO_MEMO: tuple[tuple[int, int], list] | None = None
+_PET_YOLO_ANIMS = ("stand1", "stand0", "stand2", "stand")
+# Pet.nx has no rarity field. ID order acts as an explicit sampling preference:
+# every 10 usable pets share one weight, with that weight halving every 256
+# usable pets; unused or one-frame pets stay downweighted regardless of ID.
+_PET_WEIGHT_GROUP_SIZE = 10
+_PET_WEIGHT_HALF_LIFE = 256
+_PET_WEIGHT_MIN = 0.02
+_PET_WEIGHT_UNDERWEIGHTED = 0.01
+_PET_USAGE_NAME_RE = re.compile(r"^[（(][^）)]*(?:未用|废弃)[^）)]*[）)]", re.I)
+
+
+def _yolo_pet_pool_load() -> list:
+    """YOLO pet frames from .exports/pets/manifest.csv, cached by manifest stamp.
+
+    One standing animation per pet is enough for random companions; keeping only
+    a few frames avoids rescanning 100k manifest rows for every map window.
+    """
+    global _PET_YOLO_MEMO
+    man = PET_YOLO_DIR / "manifest.csv"
+    try:
+        st = man.stat()
+        key = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return []
+    with _PET_YOLO_LOCK:
+        if _PET_YOLO_MEMO is not None and _PET_YOLO_MEMO[0] == key:
+            return _PET_YOLO_MEMO[1]
+    try:
+        man_text = man.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError):
+        try:
+            man_text = man.read_bytes().decode("utf-8", errors="replace")
+        except OSError:
+            return []
+    try:
+        dirs = [d for d in PET_YOLO_DIR.iterdir() if d.is_dir()]
+    except OSError:
+        return []
+    by_id: dict[str, Path] = {}
+    for d in dirs:
+        by_id.setdefault(d.name.split("_", 1)[0], d)
+    candidate_dirs: dict[str, Path] = {}
+    best: dict[str, tuple[int, list]] = {}
+    names: dict[str, str] = {}
+    for row in csv.DictReader(io.StringIO(man_text)):
+        pid = str(row.get("id") or "").strip()
+        if not pid.isdigit():
+            continue
+        names.setdefault(pid, str(row.get("name") or "").strip())
+        anim = str(row.get("anim") or "").strip()
+        if anim not in _PET_YOLO_ANIMS:
+            continue
+        if not str(row.get("frame") or "").strip().isdigit():
+            continue
+        prio = _PET_YOLO_ANIMS.index(anim)
+        cur = best.get(pid)
+        if cur is not None and cur[0] <= prio:
+            # Prefer frame 0. Consecutive rows within the same animation then
+            # preserve natural motion instead of mixing several standing modes.
+            if cur[0] < prio or len(cur[1]) >= 12 or "path" not in cur[1][-1]:
+                continue
+        base = by_id.get(pid)
+        if base is None:
+            base = candidate_dirs.get(pid)
+            if base is None:
+                base = next((d for d in dirs
+                             if d.name.split("_", 1)[0] == pid), None)
+                if base is not None:
+                    candidate_dirs[pid] = base
+            if base is None:
+                continue
+        fn = str(row.get("file") or "").strip()
+        if not fn:
+            continue
+        path = base / Path(fn).name
+        if not path.is_file():
+            continue
+        try:
+            w, h, ox, oy = (int(row[k]) for k in ("w", "h", "ox", "oy"))
+        except (KeyError, TypeError, ValueError):
+            continue
+        fr = {"path": path, "w": w, "h": h, "ox": ox, "oy": oy}
+        if cur is None or cur[0] > prio:
+            best[pid] = (prio, [fr])
+        else:
+            cur[1].append(fr)
+    pets = [{"id": pid, "name": names.get(pid, ""), "frames": frs}
+            for pid, (_prio, frs) in sorted(best.items(), key=lambda row: int(row[0]))
+            if frs]
+    _pet_weights_assign(pets)
+    ramped = sum(p["weight"] > _PET_WEIGHT_MIN for p in pets)
+    hidden = sum(p["weight"] == _PET_WEIGHT_UNDERWEIGHTED for p in pets)
+    with _PET_YOLO_LOCK:
+        _PET_YOLO_MEMO = (key, pets)
+    _yolo_log("pets: priority=ID order in 10-pet buckets (not Pet.nx rarity); "
+              f"pool={len(pets)} ramped={ramped} downweighted={hidden}")
+    return pets
+
+
+def _pet_weights_assign(pets: list) -> None:
+    """Prioritize ascending numeric IDs in 10-pet weight groups."""
+    usable = [p for p in pets
+              if p["name"] and len(p["frames"]) > 1
+              and not _PET_USAGE_NAME_RE.search(p["name"])]
+    ids = sorted({int(p["id"]) for p in usable})
+    ranked = {pid: rank for rank, pid in enumerate(ids, start=1)}
+    for pet in pets:
+        pid = int(pet["id"])
+        rank = ranked.get(pid)
+        if rank is None:
+            pet["weight"] = _PET_WEIGHT_UNDERWEIGHTED
+            continue
+        group = (rank - 1) // _PET_WEIGHT_GROUP_SIZE
+        group_start = group * _PET_WEIGHT_GROUP_SIZE + 1
+        pet["id_rank"] = rank
+        pet["weight_group"] = group + 1
+        pet["weight"] = max(_PET_WEIGHT_MIN,
+                            0.5 ** ((group_start - 1) /
+                                    _PET_WEIGHT_HALF_LIFE))
+
+
+def _pet_pick(pool: list, rng: random.Random) -> dict | None:
+    if not pool:
+        return None
+    # Random start offset keeps pet choices from tracking pool order directly.
+    offset = rng.getrandbits(32) % len(pool)
+    total = sum(float(p.get("weight") or 0) for p in pool)
+    if total <= 0:
+        return pool[offset]
+    point = rng.random() * total
+    for delta in range(len(pool)):
+        p = pool[(offset + delta) % len(pool)]
+        point -= float(p.get("weight") or 0)
+        if point <= 0:
+            return p
+    return pool[-1]
 
 def _player_pool_build(log=None, prog=None, force: bool = False) -> dict:
     """预渲染 N 套随机玩家外观（断点续跑，每套完成就更新 manifest）。
@@ -7289,7 +7891,7 @@ def c_clear_cache() -> dict:
 # 相机模型采样（foothold 站位 → Camera.cpp 的 target=玩家−视口/2 → VR 钳制），
 # 所以构图（含贴边、半空、玩家偏心）和真实游戏一致。
 
-YOLO_CLASSES = ["mob", "boss", "drop", "player"]
+YOLO_CLASSES = ["mob", "boss", "drop", "player", "pet"]
 _yjob: dict = {"running": False, "error": "", "stage": "", "done": 0, "total": 0,
                "log": [], "out": "", "url": "", "images": 0, "maps": 0, "total_maps": 0,
                "keepawake": "off", "inflight": {}, "kind": "train", "size": "",
@@ -7570,6 +8172,9 @@ def _yolo_label(boxes: list, left: int, top: int, W: int, H: int,
             kid = str(p.get("kind", ""))
             ent["id"] = kid
             ent["name"] = (mob_name or {}).get(kid, "")
+        elif cls == 4:                         # pet：宠物框带 id/name，便于后续统计
+            ent["id"] = str(p.get("id", ""))
+            ent["name"] = p.get("name", "")
         elif cls == 2:                         # drop：正数=道具 id(zfill8 查名)、负数=金币
             iid = str(p.get("item", ""))
             ent["id"] = iid
@@ -7965,12 +8570,53 @@ def _yolo_composite(mid: str, cls: bool, seed: str):
     im = got if got is not None else im
     got, _ = _composite_drops(None, mj, im, lay)
     im = got if got is not None else im
-    got, _ = _composite_players(None, mj, im, lay)
+    got, _ = _composite_players(None, mj, im, lay, pets=True,
+                                player_range=(0, 10))
     im = got if got is not None else im
     val = (im, backs, tex, float(ov["minx"]), float(ov["miny"]))
     _yview_cache.clear()
     _yview_cache["cur"] = (key, val)
     return val
+
+
+def _yolo_pet_preview(mid: str, seed: str, out: Path,
+                      W: int = 1366, H: int = 768) -> dict:
+    """Compose one real client window around a player, for pet QA."""
+    d = c_map_export(str(mid), preview=True, cls=False, no_bg=True)
+    outdir = Path(d["dir"])
+    mj = json.loads((outdir / "map.json").read_text(encoding="utf-8"))
+    ov = d.get("overlay") or {}
+    minx, miny = float(ov["minx"]), float(ov["miny"])
+    from PIL import Image
+    base = Image.open(outdir / "preview_nobg.png").convert("RGBA")
+    backs = mj.get("back") or []
+    R = _render_mod()
+    tex = R.TexStore([str(outdir / "img")])
+    im = base.copy()
+    lay = f"{mid}:petpreview:{seed}"
+    got, _ = _composite_mobs(_need_ws(), None, mj, im, lay, 1)
+    im = got if got is not None else im
+    got, _ = _composite_drops(None, mj, im, lay)
+    im = got if got is not None else im
+    got, places = _composite_players(None, mj, im, lay,
+                                     pool=_player_pool_load(), pets=True,
+                                     pet_pool=_yolo_pet_pool_load(),
+                                     player_range=(0, 10))
+    im = got if got is not None else im
+    if places:
+        p = places[0]
+        cx = minx + p["x"] + p["w"] / 2
+        cy = miny + p["y"] + p["h"] / 2
+        left = max(0, min(round(cx - W / 2), im.width - W))
+        top = max(0, min(round(cy - H / 2), im.height - H))
+    else:
+        left = max(0, (im.width - W) // 2)
+        top = max(0, (im.height - H) // 2)
+    win = _yolo_window(im, backs, tex, left, top, W, H, minx, miny)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    win.save(out)
+    return {"out": str(out), "players": len(places),
+            "pets": len(_yolo_pet_pool_load()), "left": left, "top": top}
 
 
 def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
@@ -8007,6 +8653,31 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
     else:
         _yolo_log("⚠ 玩家外观池未就绪：导出会退回「每窗口现渲一套」，速度慢几十倍；"
                   "建议点数据源面板「⬇ 转换缺失数据」补建")
+    ppet = _yolo_pet_pool_load() if flags["player"] else []
+    if flags["player"]:
+        msg = f"pets: {len(ppet)} pool ready (1-3 per player, 0-10 players)" if ppet \
+            else "pets: pool unavailable, players will not have pets"
+        _yolo_log(msg)
+    hit_pool = _skill_hit_pool_load() if flags.get("skill_hit") else []
+    if flags.get("skill_hit"):
+        if hit_pool:
+            hit_sources = Counter(str(p.get("level_source") or "skill_order") for p in hit_pool)
+            hit_skills = len({(p.get("job"), p.get("skill")) for p in hit_pool})
+            known = hit_sources["req_level"] + hit_sources["max_level"]
+            _yolo_log(
+                f"skill-hit pool enabled: {hit_skills} skills / {len(hit_pool)} frames; "
+                "sample by skill, lower-level first"
+            )
+            if known:
+                _yolo_log(f"skill-hit level metadata: {known} frames use req/max level")
+            if hit_sources["skill_order"]:
+                _yolo_log(
+                    f"skill-hit level fallback: {hit_sources['skill_order']} frames use "
+                    "job/skill-id order (client visual data has no level)"
+                )
+        else:
+            _yolo_log("skill-hit pool empty: export hit layers from the skill page first")
+
     ann = None
     try:
         # 防休眠必须放在 try 内：这样连「准备阶段就抛异常」也会被 finally 复位，
@@ -8133,17 +8804,24 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
                              for r in range(rows) for c in range(cols)]
                     im = base.copy()
                     try:
-                        got, mobs = _composite_mobs(ws, None, mj, im, lay, 1)
+                        got, mobs = _composite_mobs(ws, None, mj, im, lay, 1,
+                                                skill_hits=bool(hit_pool),
+                                                hit_pool=hit_pool)
                         im = got if got is not None else im
                         if flags["drop"]:
                             got, pls_d = _composite_drops(None, mj, im, lay)
                             im = got if got is not None else im
                             shared_boxes += [(2, p) for p in pls_d]
                         if flags["player"]:
-                            got, _pls = _composite_players(None, mj, im, lay,
-                                                           pool=ppool)
+                            got, _pls, _pets = _composite_players(None, mj, im, lay,
+                                                           pool=ppool,
+                                                           pets=flags["player"],
+                                                           pet_pool=ppet,
+                                                           player_range=(0, 10),
+                                                           with_pet_boxes=True)
                             im = got if got is not None else im
                             shared_boxes += [(3, p) for p in _pls]
+                            shared_boxes += [(4, p) for p in _pets]
                         for p in mobs:
                             t2 = tiers.get(str(p.get("kind")), "normal")
                             if t2 == "boss":
@@ -8202,17 +8880,24 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
                         wim = base.copy()
                         wboxes: list = []
                         try:
-                            got, mobs = _composite_mobs(ws, None, mj, wim, wlay, 1)
+                            got, mobs = _composite_mobs(ws, None, mj, wim, wlay, 1,
+                                                skill_hits=bool(hit_pool),
+                                                hit_pool=hit_pool)
                             wim = got if got is not None else wim
                             if flags["drop"]:
                                 got, pls_d = _composite_drops(None, mj, wim, wlay)
                                 wim = got if got is not None else wim
                                 wboxes += [(2, p) for p in pls_d]
                             if flags["player"]:
-                                got, _pls = _composite_players(None, mj, wim, wlay,
-                                                               pool=ppool)
+                                got, _pls, _pets = _composite_players(None, mj, wim, wlay,
+                                                               pool=ppool,
+                                                               pets=flags["player"],
+                                                               pet_pool=ppet,
+                                                               player_range=(0, 10),
+                                                               with_pet_boxes=True)
                                 wim = got if got is not None else wim
                                 wboxes += [(3, p) for p in _pls]
+                                wboxes += [(4, p) for p in _pets]
                             for p in mobs:
                                 t2 = tiers.get(str(p.get("kind")), "normal")
                                 if t2 == "boss":
@@ -8433,6 +9118,7 @@ def c_yolo_export(body: dict) -> dict:
     flags = {k: bool(body.get(k, True)) for k in ("mob", "boss", "drop", "player")}
     if not any(flags.values()):
         raise CliError("至少选一个类别", 2)
+    flags["skill_hit"] = bool(body.get("skill_hit", False))
     # 手动精调窗口：{地图id: [[left, top, W, H], ...]}（前端 YOLO 面板拖好的）
     windows: dict = {}
     for k, v in (body.get("windows") or {}).items():
@@ -8486,7 +9172,8 @@ def c_yolo_export(body: dict) -> dict:
     return {"started": True, "kind": "both", "maps": len(maps),
             "auto_zip": auto_zip, "keepawake": keepawake,
             "total": 0, "layouts": layouts, "val_views": val_views,
-            "sizes": sizes, "workers": workers}
+            "sizes": sizes, "workers": workers,
+            "skill_hit": flags["skill_hit"]}
 
 
 # 验证集布局序号从 9000 起：训练集 li 只在 0..8，seed 绝不重合，保证验证画面
@@ -8514,6 +9201,7 @@ def c_yolo_export_val(body: dict) -> dict:
     flags = {k: bool(body.get(k, True)) for k in ("mob", "boss", "drop", "player")}
     if not any(flags.values()):
         raise CliError("至少选一个类别", 2)
+    flags["skill_hit"] = bool(body.get("skill_hit", False))
     _vv = body.get("val_views")
     val_views = max(0, min(64, int(_vv))) if _vv not in (None, "") else 8
     workers = max(1, min(16, int(body.get("workers") or 4)))
@@ -8535,7 +9223,8 @@ def c_yolo_export_val(body: dict) -> dict:
         daemon=True).start()
     return {"started": True, "kind": "val", "maps": len(maps),
             "size": f"{W}x{H}", "val_views": val_views,
-            "layouts": 1, "workers": workers, "out_root": str(EXPORTS / "yolo-val")}
+            "layouts": 1, "workers": workers, "skill_hit": flags["skill_hit"],
+            "out_root": str(EXPORTS / "yolo-val")}
 
 
 def c_yolo_stop() -> dict:
@@ -8631,6 +9320,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     _POST_ONLY = {"/api/browse", "/api/pickdir", "/api/scan", "/api/convert", "/api/reconvert",
                   "/api/clsbuild", "/api/clsimgsearch",
                   "/api/mob/export", "/api/mob/features",
+                      "/api/skill/hits", "/api/skill/hit-index",
                   "/api/char/render", "/api/char/export",
                   "/api/map/export", "/api/map/pathdata", "/api/map/imgsearch",
                   "/api/map/pathdata/all",
@@ -8808,6 +9498,11 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         elif path == "/api/skill/export":
             self._api(c_skill_export_to, str(b.get("job") or ""),
                       str(b.get("skill") or ""))
+        elif path == "/api/skill/hits":
+            self._api(c_skill_export_hits, str(b.get("job") or ""),
+                      str(b.get("skill") or ""))
+        elif path == "/api/skill/hit-index":
+            self._api(c_skill_hit_index)
         elif path == "/api/dmg/sets":
             self._api(c_dmg_sets)
         elif path == "/api/dmg/export":
@@ -9143,6 +9838,8 @@ def _is_wztool(port: int) -> bool:
 
 def cmd_web(args) -> int:
     port = args.port
+    if not 1 <= port <= 65535:
+        raise CliError(f"端口号必须在 1~65535：{port}", 1)
 
     # 已经有 wztool 在跑：直接复用（双击第二次不会出现两个服务抢一个端口）
     if _port_busy(port) and _is_wztool(port):
@@ -9155,22 +9852,40 @@ def cmd_web(args) -> int:
             except Exception:
                 pass
         return 0
-    # 端口被别的程序占了（比如 sunshine 串流服务常驻 8000）：自动顺延找空位，
-    # 不再直接报错退出——双击 exe 闪退十有八九是这个。
-    if _port_busy(port):
-        for _ in range(50):
-            port += 1
-            if not _port_busy(port):
-                break
-        else:
-            raise CliError(f"端口 {args.port} 起连续 50 个都被占用了，"
-                           f"手动指定：wztool web --port 9000", 1)
-        print(f"端口 {args.port} 被别的程序占用，自动改用 {port}")
+
+    # 端口可能被别的程序占用，也可能被 Windows/Hyper-V 保留。
+    # 前者 connect_ex 能发现，后者只有 bind 才会报 WinError 10013，
+    # 所以统一以实际 bind 结果为准，失败就顺延找下一个可用端口。
+    srv = None
+    last_error = None
+    for candidate in range(port, min(65536, port + 500)):
+        if _port_busy(candidate):
+            if _is_wztool(candidate):
+                url = f"http://127.0.0.1:{candidate}/"
+                print(f"已有 wztool 服务在跑：{url} —— 直接打开页面，不再起第二个进程。")
+                if not args.no_open:
+                    try:
+                        import webbrowser
+                        webbrowser.open(url)
+                    except Exception:
+                        pass
+                return 0
+            continue
+        try:
+            srv = _Server(("127.0.0.1", candidate), _Handler)
+        except OSError as e:
+            last_error = e
+            continue
+        port = candidate
+        break
+
+    if srv is None:
+        detail = f"：{last_error}" if last_error else ""
+        raise CliError(f"端口 {args.port} 起不来{detail}；试试 wztool web --port 9000", 1)
+
+    if port != args.port:
+        print(f"端口 {args.port} 不可用，自动改用 {port}")
     url = f"http://127.0.0.1:{port}/"
-    try:
-        srv = _Server(("127.0.0.1", port), _Handler)
-    except OSError as e:
-        raise CliError(f"端口 {port} 起不来（{e}）；试试 wztool web --port 9000", 1)
     print(f"wztool web 已启动: {url}  （CLI 版页面；Ctrl+C 退出）")
     # 启动即预热小地图库（找图用）：用户点「找图」时一般已经建好，
     # 不用干等一分钟；延迟几秒让地图列表/接口先响应。

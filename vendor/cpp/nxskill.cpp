@@ -247,6 +247,32 @@ static std::string skill_name(const std::string & id) {
     return n.get_string();
 }
 
+static int node_int(nl::node n) {
+    if (!n || n.data_type() != nl::node::type::integer) return 0;
+    return static_cast<int>(n.get_integer());
+}
+
+static int skill_max_level(nl::node s) {
+    nl::node lv = s["level"];
+    if (!lv) return node_int(s["maxLevel"]);
+    if (lv.data_type() == nl::node::type::integer) return node_int(lv);
+    int count = 0;
+    for (nl::node c : lv) if (is_uint(c.name())) ++count;
+    return count;
+}
+
+static int skill_req_level(nl::node s) {
+    nl::node lv = s["level"];
+    if (!lv) return node_int(s["reqLevel"]);
+    for (nl::node c : lv) {
+        if (!is_uint(c.name())) continue;
+        int req = node_int(c["reqLevel"]);
+        if (!req) req = node_int(c["requiredLevel"]);
+        if (req) return req;
+    }
+    return 0;
+}
+
 // Job volume lookup: "<job>.img" at the root, or one level down inside a
 // named mount subtree (MobSkill/, Dragon/, ... from named --mount volumes).
 static nl::node find_job(const std::string & job) {
@@ -336,12 +362,30 @@ static int cmd_list(const std::string & job) {
         if (!first) std::cout << ",";
         first = false;
         std::cout << "{\"id\":\"" << id << "\",\"name\":\"" << esc(skill_name(id))
-                  << "\",\"icon\":" << (icon ? 1 : 0) << ",\"effects\":[";
+                  << "\",\"level\":" << skill_max_level(s)
+                  << ",\"req_level\":" << skill_req_level(s)
+                  << ",\"icon\":" << (icon ? 1 : 0) << ",\"effects\":[";
         for (size_t i = 0; i < effects.size(); ++i) {
             if (i) std::cout << ",";
             std::cout << "\"" << effects[i] << "\"";
         }
         std::cout << "]}";
+    }
+    std::cout << "]}\n";
+    return 0;
+}
+
+static int cmd_probe(const std::string & job, const std::string & skill) {
+    nl::node vol = find_job(job);
+    nl::node s = vol ? vol["skill"][skill.c_str()] : nl::node();
+    if (!s) { std::cout << "{\"found\":false}\n"; return 0; }
+    std::cout << "{\"found\":true,\"children\":[";
+    bool first = true;
+    for (nl::node c : s) {
+        if (!first) std::cout << ",";
+        first = false;
+        std::cout << "{\"name\":\"" << esc(c.name()) << "\",\"type\":"
+                  << static_cast<int>(c.data_type()) << "}";
     }
     std::cout << "]}\n";
     return 0;
@@ -356,7 +400,8 @@ static int cmd_export(const std::string & job, const std::string & skill,
 
     std::ostringstream man;
     man << "{\"job\":\"" << job << "\",\"id\":\"" << skill << "\",\"name\":\""
-        << esc(skill_name(skill)) << "\",\"seqs\":[";
+        << esc(skill_name(skill)) << "\",\"level\":" << skill_max_level(s)
+        << ",\"req_level\":" << skill_req_level(s) << ",\"seqs\":[";
     bool firstSeq = true;
 
     // Frame sequences (two nesting levels: effect/0 and effect/morning/0).
@@ -460,6 +505,7 @@ int main(int argc, char ** argv) {
     if (!load_skill()) { std::cerr << "Skill.nx not found (run from .nx dir)\n"; return 1; }
     if (args[0] == "jobs") return cmd_jobs();
     if (args[0] == "list" && args.size() > 1) return cmd_list(args[1]);
+    if (args[0] == "probe" && args.size() > 2) return cmd_probe(args[1], args[2]);
     if (args[0] == "export") {
         std::string job, skill, out;
         for (size_t i = 1; i + 1 < args.size(); i += 2) {
