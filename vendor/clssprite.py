@@ -46,7 +46,9 @@ def parse_desc(raw: bytes) -> dict:
 
 
 def build_registry(w_dir: Path, progress=None,
-                   inlink_prefixes: tuple = ()) -> dict:
+                   inlink_prefixes: tuple = (), main_sink: dict | None = None,
+                   inlink_sink: dict | None = None,
+                   inlink_filter=None) -> dict:
     """扫描全部 spritesheet_*.bundle，建立注册表。
 
     贴图解析要点：bundle 里贴图对象名是 ``<m_Name>_<atlas_idx>``，但**会重名**
@@ -57,6 +59,9 @@ def build_registry(w_dir: Path, progress=None,
     inlink_prefixes：只注册 wzpath 以任一前缀开头的描述符的 inlink 条目
     （全库 inlink 有 393 万条，其中发型占 350 万——不过滤会把注册表撑爆；
     地图渲染只需要 ("Map/",)，约 3800 条）。空 = 不过滤全部注册。
+    main_sink / inlink_sink：分开收集主帧与 inlink。做人物合成时只要
+    Character/ 的 inlink，可以在 main_sink=None 时跳过主帧写入，避免把
+    几百万条发型引用塞进普通帧注册表。
 
     progress: 可选回调 (stage_str, done, total)。
     返回 {"<wzpath/framesub>": {b, t, p, x, y, w, h, px, py}}
@@ -65,7 +70,7 @@ def build_registry(w_dir: Path, progress=None,
 
     bundles = sorted(w_dir.glob("spritesheet_*.bundle"),
                     key=lambda p: p.stat().st_size, reverse=True)
-    reg: dict[str, dict] = {}
+    reg: dict[str, dict] = main_sink if main_sink is not None else {}
     dup = 0
     for bi, bpath in enumerate(bundles):
         if progress:
@@ -137,35 +142,44 @@ def build_registry(w_dir: Path, progress=None,
                 c = pick(tex_name, frames)
                 if c is not None:
                     resolved[idx] = c
-            for atlas_idx, sub, x, y, w, h, px, py in d["frames"]:
-                c = resolved.get(atlas_idx)
-                if c is None:
-                    continue                        # 贴图不存在：跳过该帧
-                key = f"{d['wzpath']}/{sub}" if sub else d["wzpath"]
-                entry = {"b": bpath.name, "t": f"{d['name']}_{atlas_idx}",
-                         "p": c[0], "x": x, "y": y, "w": w, "h": h,
-                         "px": round(px, 4), "py": round(py, 4)}
-                if key in reg and reg[key] != entry:
-                    dup += 1
-                reg[key] = entry
-            # ---- inlink：主帧表里没有的子路径 → 复用第 v 帧的矩形 ----
-            if inlink_prefixes and not d["wzpath"].startswith(inlink_prefixes):
-                continue
             frs = d["frames"]
+            if main_sink is not None:
+                for atlas_idx, sub, x, y, w, h, px, py in frs:
+                    c = resolved.get(atlas_idx)
+                    if c is None:
+                        continue                        # 贴图不存在：跳过该帧
+                    key = f"{d['wzpath']}/{sub}" if sub else d["wzpath"]
+                    entry = {"b": bpath.name, "t": f"{d['name']}_{atlas_idx}",
+                             "p": c[0], "x": x, "y": y, "w": w, "h": h,
+                             "px": round(px, 4), "py": round(py, 4)}
+                    if key in reg and reg[key] != entry:
+                        dup += 1
+                    reg[key] = entry
+            # inlink 用目标帧的矩形，像素图直接复用目标帧的缓存 PNG。
+            # alias 保存目标帧键，避免为几百万条引用重复裁图落盘。
+            sink = inlink_sink if inlink_sink is not None else reg
             for sub, v, px, py in d.get("inlinks", ()):
                 if not sub or not (0 <= v < len(frs)):
                     continue
+                if inlink_filter is not None \
+                        and not inlink_filter(d["wzpath"], sub, v, px, py):
+                    continue
+                if inlink_prefixes and not d["wzpath"].startswith(inlink_prefixes):
+                    continue
                 key = f"{d['wzpath']}/{sub}"
-                if key in reg:
-                    continue                        # 主表（或前面的表）已有
-                _, _, x, y, w, h, tpx, tpy = frs[v]
+                if key in sink:
+                    continue
+                _, tsub, x, y, w, h, tpx, tpy = frs[v]
                 c = resolved.get(frs[v][0])
                 if c is None:
                     continue
-                reg[key] = {"b": bpath.name, "t": f"{d['name']}_{frs[v][0]}",
-                            "p": c[0], "x": x, "y": y, "w": w, "h": h,
-                            "px": round(px if px is not None else tpx, 4),
-                            "py": round(py if py is not None else tpy, 4)}
+                base = f"{d['wzpath']}/{tsub}" if tsub else d["wzpath"]
+                sink[key] = {"b": bpath.name,
+                             "t": f"{d['name']}_{frs[v][0]}",
+                             "p": c[0], "x": x, "y": y, "w": w, "h": h,
+                             "px": round(px if px is not None else tpx, 4),
+                             "py": round(py if py is not None else tpy, 4),
+                             "alias": base}
     if dup and progress:
         progress(f"警告：{dup} 个键跨包重复", len(bundles), len(bundles))
     return reg

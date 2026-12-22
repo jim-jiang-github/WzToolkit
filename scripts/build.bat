@@ -113,6 +113,7 @@ set "PYTHONPATH=%PYLIBS%"
     --collect-all "fmod_toolkit" ^
     --collect-all "astc_encoder" ^
     --collect-all "archspec" ^
+    --runtime-tmpdir ".runtime" ^
     --distpath "%ROOT%\bin" ^
     --workpath "%ROOT%\.build\wztool" ^
     --specpath "%ROOT%\.build\wztool" ^

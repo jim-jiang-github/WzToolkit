@@ -5,6 +5,7 @@
 //   nxchar icon <Category> <id> <out.png>
 //   nxchar tiles <slot> <out>          -> 批量导出该部位全部素材的 stand1 首帧图层
 //                                         输出 <out>/img/*.png + <out>/<slot>/<id>.json
+//   nxchar maps <slot> <out.jsonl>     -> 批量导出该部位每个图层的 map 锚点（不导图片）
 //
 // Categories: Skin (root 000020XX body / 000120XX head), Hair, Face, Cap, Coat,
 //             Pants, Longcoat, Shoes, Glove, Cape, Shield, Weapon
@@ -604,6 +605,85 @@ static int cmd_tiles(int argc, char ** argv) {
     return 0;
 }
 
+// ---------------------------------------------------------------- maps
+// 只导出 map 锚点，不碰位图：Python 侧据此建怀旧服人物精确拼装索引。
+static void maps_emit(std::ostream & os, const std::string & id,
+                      const std::string & slot, const std::string & anim,
+                      const std::string & frame, const std::string & part,
+                      nl::node n) {
+    nl::node mp = n["map"];
+    if (!mp) return;
+    std::ostringstream body;
+    bool first = true;
+    for (nl::node v : mp) {
+        if (v.data_type() != nl::node::type::vector) continue;
+        if (!first) body << ",";
+        first = false;
+        body << "\"" << esc(v.name()) << "\":[" << v.x() << "," << v.y() << "]";
+    }
+    if (first) return;
+    os << "{\"id\":\"" << esc(id) << "\",\"slot\":\"" << esc(slot)
+       << "\",\"anim\":\"" << esc(anim) << "\",\"frame\":\"" << esc(frame)
+       << "\",\"part\":\"" << esc(part) << "\",\"map\":{"
+       << body.str() << "}}\n";
+}
+
+static void maps_walk(std::ostream & os, const std::string & id,
+                      const std::string & slot, nl::node item) {
+    for (nl::node a : item) {
+        std::string an = a.name();
+        if (a.get_bitmap()) {
+            maps_emit(os, id, slot, an, "0", "", a);
+            continue;
+        }
+        for (nl::node f : a) {
+            std::string fn = f.name();
+            if (f.get_bitmap()) {
+                maps_emit(os, id, slot, an, fn, "", f);
+                continue;
+            }
+            for (nl::node p : f)
+                if (p.get_bitmap()) maps_emit(os, id, slot, an, fn, p.name(), p);
+        }
+    }
+}
+
+static int cmd_maps(int argc, char ** argv) {
+    if (argc < 4) { std::cerr << "usage: nxchar maps <slot> <out.jsonl>\n"; return 2; }
+    std::string slot = argv[2], out = argv[3];
+    std::ofstream os(out);
+    if (!os) { std::cerr << "cannot write " << out << "\n"; return 2; }
+    int total = 0;
+    if (slot == "skin" || slot == "head") {
+        for (nl::node it : nl::nx::Character) {
+            std::string nm = it.name();
+            if (nm.size() < 5 || nm.compare(nm.size() - 4, 4, ".img") != 0) continue;
+            std::string prefix = (slot == "skin") ? "000020" : "000120";
+            if (nm.compare(0, prefix.size(), prefix) != 0) continue;
+            std::string id = nm.substr(0, nm.size() - 4);
+            maps_walk(os, id, slot, it);
+            ++total;
+        }
+    } else {
+        const char * cat = category_of(slot);
+        if (!*cat) { std::cerr << "unknown slot " << slot << "\n"; return 2; }
+        nl::node dir = nl::nx::Character[cat];
+        if (!dir) { std::cerr << "no category " << cat << "\n"; return 2; }
+        for (nl::node it : dir) {
+            std::string nm = it.name();
+            if (nm.size() < 5 || nm.compare(nm.size() - 4, 4, ".img") != 0) continue;
+            std::string id = nm.substr(0, nm.size() - 4);
+            bool numeric = true;
+            for (char c : id) if (!std::isdigit(static_cast<unsigned char>(c))) numeric = false;
+            if (!numeric) continue;
+            maps_walk(os, id, slot, it);
+            ++total;
+        }
+    }
+    std::cout << "{\"slot\":\"" << esc(slot) << "\",\"items\":" << total << "}\n";
+    return 0;
+}
+
 int main(int argc, char ** argv) {
     if (argc < 2) {
         std::cerr << "usage:\n"
@@ -620,6 +700,7 @@ int main(int argc, char ** argv) {
     if (cmd == "list") return cmd_list(argc > 2 ? argv[2] : "");
     if (cmd == "icon" && argc >= 5) return cmd_icon(argv[2], argv[3], argv[4]);
     if (cmd == "tiles" && argc >= 4) return cmd_tiles(argc, argv);
+    if (cmd == "maps" && argc >= 4) return cmd_maps(argc, argv);
     if (cmd == "dump") return cmd_dump(argc, argv);
     std::cerr << "unknown command " << cmd << "\n";
     return 1;

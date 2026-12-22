@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import base64
 import csv
+import gc
 import gzip
 import hashlib
 import importlib.util
@@ -48,7 +49,8 @@ import threading
 import time
 import zipfile
 from collections import Counter, OrderedDict
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from concurrent.futures import (FIRST_COMPLETED, ProcessPoolExecutor,
+                                ThreadPoolExecutor, as_completed, wait)
 from pathlib import Path
 
 # 图片找图只用到 cv2 + numpy；缺了别拦着其它功能，调用时再报错
@@ -92,11 +94,21 @@ if getattr(sys, "frozen", False) and not (BIN / "NoLifeWzToNx.exe").exists():
         BIN = _exe_dir
 CACHE = ROOT / ".cache"
 EXPORTS = ROOT / ".exports"
+RUNTIME_TMP = ROOT / ".runtime"                  # PyInstaller 解包与临时文件，同样留在程序目录
 WEBUI = ROOT / "webui"                          # Web UI 页面目录（cli.html）
 if not WEBUI.exists() and getattr(sys, "frozen", False):   # 举例：exe 单独丢在别处
     WEBUI = Path(getattr(sys, "_MEIPASS", ROOT)) / "webui"
 STATE = ROOT / "workspace.json"                # 记住上次选的工作区
 CN_NX = CACHE / "cn"                           # 国服官方数据转换出的 .nx（写安装目录没权限）
+
+if getattr(sys, "frozen", False):
+    # --runtime-tmpdir 只控制 bootloader 最早的一次解包；这里继续把 Python 与
+    # 第三方库创建的临时文件也限制在程序目录，避免再写系统 %TEMP%。
+    RUNTIME_TMP.mkdir(parents=True, exist_ok=True)
+    for _tmp_env in ("TEMP", "TMP", "TMPDIR"):
+        os.environ[_tmp_env] = str(RUNTIME_TMP)
+    import tempfile as _tempfile
+    _tempfile.tempdir = str(RUNTIME_TMP)
 
 TOOLS = ("NoLifeWzToNx", "nxmap", "nxmob", "nxnpc", "nxscan", "nxchar", "nxpet")
 
@@ -325,10 +337,16 @@ def c_state() -> dict:
     return {"workspace": str(_ws) if _ws else None,
             "cn": {"data": str(cn), "nx_dir": str(CN_NX)} if cn else None,
             "cls": _cls_state(),
+            "wzjs": _wzjs_state(),
+            "assets": _cls_assets_state(),
+            "icons": _cls_icons_state(),
+            "frames": _cls_frame_cache_state(),
             "dmg": _dmg_state(),
             "player_pool": _player_pool_state(),
             "tools_ok": tools_ok(),
+            "cache": str(CACHE),
             "exports": str(EXPORTS),
+            "runtime": str(RUNTIME_TMP),
             "ui": c_ui()["ui"]}
 
 
@@ -549,6 +567,12 @@ def c_workspace(path: str) -> dict:
                 "cls": _cls_state(),
                 # 怀旧服大图库状态（WZJS 1750 张可渲染地图；stale=客户端更新过要重建）
                 "wzjs": _wzjs_state(),
+                # 怀旧服人物 / 怪物 / 宠物 / 技能 / 特效素材目录
+                "assets": _cls_assets_state(),
+                # 怀旧服掉落物 / 装备图鉴图标
+                "icons": _cls_icons_state(),
+                # 怀旧服全素材逐帧图片缓存状态
+                "frames": _cls_frame_cache_state(),
                 # 伤害数字库状态（Effect/BasicEff.img 的 No* 数字集）
                 "dmg": _dmg_state(),
                 # 玩家外观池（YOLO 导出每窗口读现成 PNG，避免逐窗口 nxchar）
@@ -1646,13 +1670,14 @@ def _cls_ready() -> bool:
 
 def _cls_state() -> dict:
     w = _cls_w_dir()
+    ready = _cls_ready()
     n = 0
-    if w is not None and _cls_ready():
+    if w is not None and ready:
         try:
             n = len(json.loads((CLS_MMIDX / "index.json").read_text(encoding="utf-8")))
         except (OSError, ValueError):
             n = 0
-    return {"dir": str(w) if w else None, "ready": _cls_ready(), "count": n,
+    return {"dir": str(w) if w else None, "ready": ready, "count": n,
             "building": _clsjob["running"]}
 
 
@@ -1929,6 +1954,35 @@ PORTAL_SHEET = CACHE / "portal" / "portal-sheet.png"  # 客户端传送门动画
 _wzjsjob: dict = {"running": False, "error": "", "done": 0, "total": 0, "stage": ""}
 _wzjs_lock = threading.Lock()
 
+# ── 怀旧服素材目录（人物 / 怪物 / 宠物 / 技能 / 特效）──────────────────
+# 和国服 .nx 完全独立：直接读怀旧服 spritesheet + json 包，转换阶段只写紧凑
+# 目录，实际取帧时再按注册表裁图；导出时逐帧落 PNG + manifest。
+CLS_ASSETS = CACHE / "cls-assets"
+CLS_ASSET_INDEX = CLS_ASSETS / "catalog.json.gz"
+CLS_ASSET_STATE = CLS_ASSETS / "state.json"
+CLS_ASSET_FRAMES = CLS_ASSETS / "frames"
+CLS_ASSET_DETAILS = CLS_ASSETS / "details"
+CLS_FRAME_META = CLS_ASSETS / "frames.json"
+CLS_CHAR_INLINKS = CLS_ASSETS / "char-inlinks.json.gz"
+CLS_CHAR_COMPOSITES = CLS_ASSETS / "character-composites"
+CLS_ASSET_VER = 4
+CLS_FRAME_VER = 3                         # 3 = 人物详情补齐 Character inlink 帧
+CLS_CHAR_INLINK_VER = 1
+_cls_assets_ready_memo: dict = {}
+_assetsjob: dict = {"running": False, "error": "", "done": 0, "total": 0,
+                    "stage": ""}
+_framejob: dict = {"running": False, "error": "", "done": 0, "total": 0,
+                   "stage": ""}
+_assetxjob: dict = {"running": False, "error": "", "done": 0, "total": 0,
+                    "stage": "", "result": None}
+_assets_lock = threading.Lock()
+_frame_cache_lock = threading.Lock()
+_assetx_lock = threading.Lock()
+_cls_asset_memo: dict = {"key": None, "catalog": None}
+_cls_frame_lock = threading.RLock()
+_cls_detail_memo: OrderedDict = OrderedDict()
+_cls_char_inlinks_memo: dict = {"key": None, "data": None, "roots": None}
+
 
 def _wzjs_stamp(w: Path) -> str:
     """来源戳：json 地图包 + 全部 spritesheet 包的 名字/mtime/size。"""
@@ -2161,14 +2215,1638 @@ _WZJS_REGISTRY_MEMO: dict[str, tuple[str, dict]] = {}
 _WZJS_REGISTRY_LOCK = threading.Lock()
 
 
+def _cls_assets_stamp(w: Path) -> str:
+    """怀旧服素材目录的来源戳：json + 全部 spritesheet 包 + 适配器版本。"""
+    parts = []
+    for pat in ("json_*", "spritesheet_*"):
+        for p in sorted((w / "w").glob(pat)):
+            st = p.stat()
+            parts.append(f"{p.name}:{st.st_mtime:.0f}:{st.st_size}")
+    parts.append(f"adapter:{_cls_adapter_stamp()}")
+    return "|".join(parts)
+
+
+def _cls_asset_catalog(required: bool = True) -> dict:
+    """读取怀旧服素材目录（gzip JSON，带内存 memo 与来源戳校验）。"""
+    w = _cls_w_dir()
+    if w is None:
+        if required:
+            raise CliError("找不到怀旧服数据（…\\mxdclassic\\Maplestory_Classic_Data\\"
+                           "StreamingAssets\\aa）", 1)
+        return {}
+    stamp = _cls_assets_stamp(w)
+    try:
+        stat = CLS_ASSET_INDEX.stat()
+        mkey = f"{stat.st_mtime_ns}:{stat.st_size}:{stamp}"
+    except OSError:
+        if required:
+            raise CliError("怀旧服素材目录还没转换 —— 点「只转怀旧服」", 1)
+        return {}
+    hit = _cls_asset_memo
+    if hit.get("key") == mkey and hit.get("catalog") is not None:
+        return hit["catalog"]
+    try:
+        with gzip.open(CLS_ASSET_INDEX, "rt", encoding="utf-8") as f:
+            cat = json.load(f)
+        if cat.get("ver") != CLS_ASSET_VER or cat.get("stamp") != stamp:
+            if required:
+                raise CliError("怀旧服素材目录已过期 —— 点「只转怀旧服」重建", 1)
+            return {}
+    except CliError:
+        raise
+    except (OSError, ValueError):
+        if required:
+            raise CliError("怀旧服素材目录损坏 —— 点「只转怀旧服」重建", 1)
+        return {}
+    _cls_asset_memo.update(key=mkey, catalog=cat)
+    return cat
+
+
+def _cls_assets_ready() -> bool:
+    w = _cls_w_dir()
+    if w is None or not CLS_ASSET_INDEX.is_file() or not CLS_ASSET_STATE.is_file():
+        return False
+    try:
+        st = json.loads(CLS_ASSET_STATE.read_text(encoding="utf-8"))
+        if not (st.get("ver") == CLS_ASSET_VER
+                and st.get("stamp") == _cls_assets_stamp(w)
+                and bool(st.get("summary"))):
+            return False
+        ci = CLS_ASSET_INDEX.stat()
+        key = f"{ci.st_mtime_ns}:{ci.st_size}:{st.get('stamp')}"
+        memo = _cls_assets_ready_memo
+        if memo.get("key") == key:
+            return bool(memo.get("ok"))
+        with gzip.open(CLS_ASSET_INDEX, "rt", encoding="utf-8") as f:
+            cat = json.load(f)
+        ok = cat.get("ver") == CLS_ASSET_VER and cat.get("stamp") == st.get("stamp")
+        _cls_assets_ready_memo.update(key=key, ok=ok)
+        return ok
+    except (OSError, ValueError):
+        return False
+
+
+def _cls_assets_state() -> dict:
+    w = _cls_w_dir()
+    ready = _cls_assets_ready()
+    summary: dict = {}
+    stale = False
+    if CLS_ASSET_STATE.is_file():
+        try:
+            state = json.loads(CLS_ASSET_STATE.read_text(encoding="utf-8"))
+            summary = state.get("summary") or {}
+            stale = bool(summary) and not ready
+        except Exception:                  # noqa: BLE001
+            summary = {}
+    cats = {}
+    for cat in ("character", "mob", "pet", "skill", "effect"):
+        row = summary.get(cat) or {}
+        cats[cat] = {"count": int(row.get("count") or 0),
+                     "frames": int(row.get("frames") or 0),
+                     "groups": row.get("groups") or {}}
+    return {
+        "dir": str(w) if w else None,
+        "ready": ready,
+        "stale": stale,
+        "count": sum(v["count"] for v in cats.values()),
+        "frames": sum(v["frames"] for v in cats.values()),
+        "categories": cats,
+        "building": _assetsjob["running"],
+        "done": _assetsjob.get("done", 0),
+        "total": _assetsjob.get("total", 0),
+        "stage": _assetsjob.get("stage", ""),
+        "error": _assetsjob.get("error", ""),
+    }
+
+
+def _cls_assets_build(log=None) -> None:
+    """后台任务：建怀旧服人物/怪物/宠物/技能/特效素材目录。"""
+    if not _assets_lock.acquire(blocking=False):
+        return
+    try:
+        w = _cls_w_dir()
+        if w is None:
+            raise CliError("找不到怀旧服数据（…\\mxdclassic\\Maplestory_Classic_Data\\"
+                           "StreamingAssets\\aa）", 1)
+        _assetsjob.update(running=True, error="", done=0, total=0,
+                          stage="读取 spritesheet 注册表")
+        reg = _wzjs_registry(
+            w, progress=lambda stage, done, total:
+            _assetsjob.update(stage=stage, done=done, total=total))
+        if not reg:
+            raise CliError("spritesheet 注册表为空，无法生成怀旧服素材目录", 1)
+        from vendor.clsassets import build_catalog
+        stamp = _cls_assets_stamp(w)
+        catalog = build_catalog(
+            w, reg, stamp,
+            progress=lambda stage, done, total:
+            _assetsjob.update(stage=stage, done=done, total=total))
+        CLS_ASSETS.mkdir(parents=True, exist_ok=True)
+        tmp = CLS_ASSET_INDEX.with_suffix(".tmp")
+        with gzip.open(tmp, "wt", encoding="utf-8") as f:
+            json.dump(catalog, f, ensure_ascii=False, separators=(",", ":"))
+        os.replace(tmp, CLS_ASSET_INDEX)
+        state = {"ver": CLS_ASSET_VER, "stamp": stamp,
+                 "summary": catalog.get("summary") or {}}
+        stmp = CLS_ASSET_STATE.with_suffix(".tmp")
+        stmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+        os.replace(stmp, CLS_ASSET_STATE)
+        _cls_asset_memo.update(key=None, catalog=None)
+        _cls_assets_ready_memo.update(key=None, ok=False)
+        sm = catalog.get("summary") or {}
+        msg = ("怀旧服素材目录完成："
+               f"人物 {sm.get('character', {}).get('count', 0)} 个部件 / "
+               f"{sm.get('character', {}).get('frames', 0)} 帧，"
+               f"怪物 {sm.get('mob', {}).get('count', 0)} 只，"
+               f"宠物 {sm.get('pet', {}).get('count', 0)} 只，"
+               f"技能 {sm.get('skill', {}).get('count', 0)} 个，"
+               f"特效 {sm.get('effect', {}).get('frames', 0)} 帧")
+        _assetsjob["stage"] = msg
+        if log:
+            log(msg)
+    except Exception as exc:               # noqa: BLE001
+        _assetsjob["error"] = str(exc)
+    finally:
+        _assetsjob["running"] = False
+        _assets_lock.release()
+
+
+def _cls_frame_image(key: str, reg: dict | None = None):
+    """按注册表键裁出一帧（PIL RGBA）；帧键只允许来自当前 spritesheet 注册表。"""
+    w = _cls_w_dir()
+    if w is None:
+        raise CliError("找不到怀旧服数据", 1)
+    if reg is None:
+        reg = _wzjs_registry(w)
+    entry = reg.get(key)
+    if entry is None:
+        raise CliError("怀旧服没有这帧资源", 2)
+    with _cls_frame_lock:
+        if str(w) not in _CLS_BUNDLE_TEX:
+            from vendor.clsmap import BundleTex
+            _CLS_BUNDLE_TEX[str(w)] = BundleTex(w)
+        return _CLS_BUNDLE_TEX[str(w)].frame(entry)
+
+
+def _cls_frame_cache_ready() -> bool:
+    w = _cls_w_dir()
+    if w is None:
+        return False
+    try:
+        meta = json.loads(CLS_FRAME_META.read_text(encoding="utf-8"))
+        return (meta.get("ver") == CLS_FRAME_VER
+                and meta.get("stamp") == _cls_assets_stamp(w)
+                and bool(meta.get("complete"))
+                and int(meta.get("count") or 0) > 0
+                and int(meta.get("done") or 0) >= int(meta.get("count") or 1))
+    except (OSError, ValueError):
+        return False
+
+
+def _cls_frame_cache_state() -> dict:
+    w = _cls_w_dir()
+    meta = {}
+    try:
+        meta = json.loads(CLS_FRAME_META.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        pass
+    building = _framejob["running"]
+    return {"dir": str(w) if w else None,
+            "ready": _cls_frame_cache_ready(),
+            "building": building,
+            "done": (_framejob.get("done", 0) if building
+                     else int(meta.get("done") or _framejob.get("done", 0))),
+            "total": int(meta.get("count") or _framejob.get("total", 0)),
+            "stage": _framejob.get("stage", ""),
+            "error": _framejob.get("error", "")}
+
+
+def _cls_detail_bucket(ident: str) -> str:
+    return str(ident or "")[:2] or "_"
+
+
+def _cls_detail_cache_file(cat: str, group: str, ident: str) -> Path:
+    """按素材 id 前缀拆卷，点开一个素材只解压这一小份详情索引。"""
+    bucket = _cls_detail_bucket(ident)
+    digest = hashlib.sha1(f"{cat}/{group}/{bucket}".encode("utf-8")).hexdigest()[:20]
+    return CLS_ASSET_DETAILS / cat / (digest + ".json.gz")
+
+
+def _cls_detail_cache_read(cat: str, group: str, ident: str, stamp: str) -> dict | None:
+    p = _cls_detail_cache_file(cat, group, ident)
+    try:
+        st = p.stat()
+        key = f"{p}:{st.st_mtime_ns}:{st.st_size}"
+        data = _cls_detail_memo.get(key)
+        if data is None:
+            with gzip.open(p, "rt", encoding="utf-8") as f:
+                data = json.load(f)
+            _cls_detail_memo[key] = data
+            while len(_cls_detail_memo) > 32:
+                _cls_detail_memo.popitem(last=False)
+        else:
+            _cls_detail_memo.move_to_end(key)
+        if (data.get("ver") == CLS_FRAME_VER and data.get("stamp") == stamp
+                and data.get("cat") == cat and data.get("group") == group
+                and data.get("bucket") == _cls_detail_bucket(ident)):
+            return (data.get("items") or {}).get(str(ident))
+    except (OSError, ValueError, AttributeError):
+        pass
+    return None
+
+
+def _cls_frame_cache_file(key: str) -> Path:
+    digest = hashlib.sha1(key.encode("utf-8")).hexdigest()
+    return CLS_ASSET_FRAMES / digest[:2] / (digest + ".png")
+
+
+def _cls_frame_disk_hit(key: str, digest: str | None = None) -> Path | None:
+    digest = digest or hashlib.sha1(key.encode("utf-8")).hexdigest()
+    p = CLS_ASSET_FRAMES / digest[:2] / (digest + ".png")
+    if p.is_file():
+        return p
+    # 兼容旧版未分桶的一帧缓存。
+    legacy = CLS_ASSET_FRAMES / (digest + ".png")
+    return legacy if legacy.is_file() else None
+
+
+def _cls_frame_cache_worker(args) -> dict:
+    """全量帧缓存子进程：只访问一个资源注册表分片，写自己的状态文件。"""
+    w = Path(str(args[0]))
+    keys = list(args[1] or [])
+    status_path = Path(str(args[2]))
+    image_budget = int(args[3] or 256_000_000)
+    total = len(keys)
+    done = 0
+
+    def status(error: str = "") -> None:
+        # 父进程会轮询这个文件；Windows 下原子 rename 可能撞上读句柄，
+        # 所以原地覆盖，父进程遇到半截 JSON 时当作“本次尚未更新”。
+        status_path.write_text(
+            json.dumps({"done": done, "total": total, "error": error}),
+            encoding="utf-8")
+
+    status()
+    try:
+        reg = _wzjs_registry(w)
+        from vendor.clsmap import BundleTex
+        tex = None
+        current_bundle = ""
+        for key in keys:
+            entry = reg.get(key)
+            if entry is None:
+                raise CliError(f"注册表缺少帧：{key}", 1)
+            bundle = str(entry.get("b") or "")
+            if tex is None or bundle != current_bundle:
+                if tex is not None:
+                    tex.clear_cache()
+                    gc.collect()
+                tex = BundleTex(w)
+                tex.MAX_BYTES = image_budget
+                current_bundle = bundle
+            digest = hashlib.sha1(key.encode("utf-8")).hexdigest()
+            if _cls_frame_disk_hit(key, digest) is None:
+                im = tex.frame(entry)
+                if im is None:
+                    raise CliError(f"这帧贴图读取失败：{key}", 1)
+                p = CLS_ASSET_FRAMES / digest[:2] / (digest + ".png")
+                p.parent.mkdir(parents=True, exist_ok=True)
+                tmp = p.with_suffix(f".{os.getpid()}.tmp")
+                im.save(tmp, format="PNG", compress_level=1)
+                os.replace(tmp, p)
+            done += 1
+            if done % 100 == 0 or done == total:
+                status()
+        if tex is not None:
+            tex.clear_cache()
+        status()
+        return {"done": done, "total": total, "error": ""}
+    except Exception as exc:                       # noqa: BLE001
+        status(str(exc))
+        raise
+
+
+def _cls_reset_bundle_cache(w: Path) -> None:
+    with _cls_frame_lock:
+        tex = _CLS_BUNDLE_TEX.pop(str(w), None)
+    if tex is not None and hasattr(tex, "clear_cache"):
+        tex.clear_cache()
+        gc.collect()
+
+
+_CLS_CHAR_INLINK_PARTS = {
+    "Face", "Cap", "Coat", "Pants", "Longcoat", "Shoes", "Glove",
+    "Cape", "Shield", "Weapon",
+}
+
+
+def _cls_char_inlink_roots(catalog: dict) -> set[str]:
+    roots: set[str] = set()
+    for items in (((catalog.get("assets") or {}).get("character") or {}).values()):
+        for ent in items.values():
+            if ent.get("root"):
+                roots.add(str(ent["root"]))
+            roots.update(str(r) for r in (ent.get("extra_roots") or []) if r)
+    return roots
+
+
+def _cls_char_inlinks_load(stamp: str, catalog: dict) -> tuple[dict, dict]:
+    """读取 Character inlink 索引（仅非头发部位），并按素材根缓存切片。"""
+    try:
+        st = CLS_CHAR_INLINKS.stat()
+        key = f"{st.st_mtime_ns}:{st.st_size}:{stamp}"
+        if _cls_char_inlinks_memo.get("key") == key:
+            return (_cls_char_inlinks_memo.get("data") or {},
+                    _cls_char_inlinks_memo.get("roots") or {})
+        with gzip.open(CLS_CHAR_INLINKS, "rt", encoding="utf-8") as f:
+            raw = json.load(f)
+        if raw.get("ver") != CLS_CHAR_INLINK_VER or raw.get("stamp") != stamp:
+            return {}, {}
+        data = raw.get("inlinks") or {}
+        from vendor.clsassets import build_root_index
+        roots = build_root_index(data, _cls_char_inlink_roots(catalog))
+        _cls_char_inlinks_memo.update(key=key, data=data, roots=roots)
+        return data, roots
+    except (OSError, ValueError, AttributeError):
+        return {}, {}
+
+
+def _cls_char_inlinks_build(w: Path, stamp: str, log=None) -> dict:
+    """扫描 spritesheet 描述符，收集人物服装/武器 inlink。
+
+    发型有 400 多万条动作引用，但对整套人物合成没有新增像素；这里跳过
+    发型，只保留肤色、脸、衣服、鞋、手套、披风、武器等约 50 万条。
+    """
+    try:
+        with gzip.open(CLS_CHAR_INLINKS, "rt", encoding="utf-8") as f:
+            old = json.load(f)
+        if old.get("ver") == CLS_CHAR_INLINK_VER and old.get("stamp") == stamp:
+            return old.get("inlinks") or {}
+    except (OSError, ValueError):
+        pass
+
+    def wanted(wzpath: str, _sub: str, _v: int, px, py) -> bool:
+        parts = str(wzpath or "").split("/")
+        if len(parts) < 2 or parts[0] != "Character":
+            return False
+        slot = parts[1]
+        return slot in _CLS_CHAR_INLINK_PARTS or slot.isdigit()
+
+    if log:
+        log("扫描怀旧服人物 spritesheet（补齐衣服/武器 inlink 帧）…")
+    _framejob["stage"] = "扫描人物 inlink 索引"
+    from vendor.clssprite import build_registry
+    out: dict = {}
+    build_registry(
+        w / "w",
+        progress=lambda stage, done, total: _framejob.update(
+            stage=f"扫描人物 inlink 索引：{stage}", done=done, total=total),
+        inlink_prefixes=("Character/",), main_sink=None,
+        inlink_sink=out, inlink_filter=wanted)
+    CLS_ASSETS.mkdir(parents=True, exist_ok=True)
+    tmp = CLS_CHAR_INLINKS.with_suffix(".tmp")
+    with gzip.open(tmp, "wt", encoding="utf-8") as f:
+        json.dump({"ver": CLS_CHAR_INLINK_VER, "stamp": stamp,
+                   "inlinks": out}, f, ensure_ascii=False,
+                  separators=(",", ":"))
+    os.replace(tmp, CLS_CHAR_INLINKS)
+    _cls_char_inlinks_memo.update(key=None, data=None, roots=None)
+    if log:
+        log(f"人物 inlink 索引完成：{len(out)} 帧")
+    return out
+
+
+def _cls_frame_cache_build(log=None) -> None:
+    """转换阶段把全部可浏览帧裁成 PNG，并生成按分类卷读取的详情索引。"""
+    if not _frame_cache_lock.acquire(blocking=False):
+        return
+    try:
+        w = _cls_w_dir()
+        if w is None:
+            raise CliError("找不到怀旧服数据", 1)
+        catalog = _cls_asset_catalog()
+        stamp = str(catalog.get("stamp") or _cls_assets_stamp(w))
+        old_meta = {}
+        try:
+            old_meta = json.loads(CLS_FRAME_META.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
+        if old_meta.get("stamp") != stamp:
+            # 客户端资源更新后，旧 PNG 与详情索引都不能再复用。
+            if CLS_ASSET_FRAMES.exists():
+                drop_dir(CLS_ASSET_FRAMES)
+            if CLS_ASSET_DETAILS.exists():
+                drop_dir(CLS_ASSET_DETAILS)
+            _cls_detail_memo.clear()
+        _framejob.update(running=True, error="", done=0, total=0,
+                         stage="补齐怀旧服人物 inlink 帧")
+        char_inlinks = _cls_char_inlinks_build(w, stamp, log=log)
+        if (old_meta.get("ver") != CLS_FRAME_VER
+                and CLS_ASSET_DETAILS.exists()):
+            # 详情索引格式升级只换小卷，已落盘的逐帧 PNG 保持复用。
+            drop_dir(CLS_ASSET_DETAILS)
+            _cls_detail_memo.clear()
+        reg = _wzjs_registry(w)
+        from vendor.clsassets import (asset_detail, build_root_index,
+                                      classify_key)
+        assets = catalog.get("assets") or {}
+        roots = {str(ent.get("root") or "")
+                 for groups in assets.values()
+                 for items in groups.values()
+                 for ent in items.values()}
+        roots.update(str(r) for groups in assets.values()
+                     for items in groups.values()
+                     for ent in items.values()
+                     for r in (ent.get("extra_roots") or []))
+        root_index = build_root_index(reg, roots)
+        char_inlink_index = build_root_index(
+            char_inlinks, _cls_char_inlink_roots(catalog))
+
+        needed: set[str] = set()
+        assets_written = 0
+        for cat, groups in assets.items():
+            for group, items in groups.items():
+                buckets: dict[str, dict[str, dict]] = {}
+                for ident in items:
+                    d = asset_detail(
+                        reg, catalog, cat, group, ident,
+                        root_index=root_index,
+                        inlink_reg=char_inlinks if cat == "character" else None,
+                        inlink_root_index=char_inlink_index if cat == "character" else None)
+                    buckets.setdefault(_cls_detail_bucket(str(ident)), {})[str(ident)] = d
+                    assets_written += 1
+                    if d.get("frames"):
+                        needed.update(str(fr.get("key")) for fr in d["frames"]
+                                      if fr.get("key"))
+                    for seq in d.get("seqs") or []:
+                        needed.update(str(fr.get("key"))
+                                      for fr in seq.get("frames") or []
+                                      if fr.get("key"))
+                    needed.update(str(fr.get("key")) for fr in d.get("icons") or []
+                                  if fr.get("key"))
+                for bucket_name, bucket_items in buckets.items():
+                    payload = {"ver": CLS_FRAME_VER, "stamp": stamp,
+                               "cat": cat, "group": group,
+                               "bucket": bucket_name, "items": bucket_items}
+                    dst = _cls_detail_cache_file(cat, group, bucket_name)
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = dst.with_suffix(f".{os.getpid()}.tmp")
+                    with gzip.open(tmp, "wt", encoding="utf-8") as f:
+                        json.dump(payload, f, ensure_ascii=False,
+                                  separators=(",", ":"))
+                    os.replace(tmp, dst)
+                _framejob["stage"] = (
+                    f"整理素材详情索引 {assets_written} 个（{cat}/{group}）")
+
+        # 按底层 atlas 排序，连续裁剪同一张图上的帧，避免反复解包和解码。
+        ordered = sorted(
+            (k for k in needed if k in reg),
+            key=lambda k: (str(reg[k].get("b") or ""),
+                           int(reg[k].get("p") or 0), k))
+        total = len(ordered)
+        _framejob.update(total=total, stage=f"生成素材帧缓存 0/{total}")
+        CLS_ASSETS.mkdir(parents=True, exist_ok=True)
+
+        def write_meta(done: int, complete: bool) -> None:
+            meta = {"ver": CLS_FRAME_VER, "stamp": stamp, "count": total,
+                    "done": done, "assets": len(needed), "complete": complete}
+            tmp = CLS_FRAME_META.with_suffix(".tmp")
+            tmp.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+            for attempt in range(20):
+                try:
+                    os.replace(tmp, CLS_FRAME_META)
+                    break
+                except PermissionError:
+                    if attempt == 19:
+                        raise
+                    time.sleep(0.05)
+
+        write_meta(0, total == 0)
+        done = 0
+        if total:
+            # 同一 atlas 尽量留在同一分片；再按帧数贪心分配，避免某个进程
+            # 分到几个超大图集后成为尾拖。
+            groups: list[list[str]] = []
+            last_sig = None
+            for key in ordered:
+                entry = reg[key]
+                sig = (str(entry.get("b") or ""), int(entry.get("p") or 0))
+                if sig != last_sig:
+                    groups.append([])
+                    last_sig = sig
+                groups[-1].append(key)
+
+            workers = min(4, len(groups), max(1, total // 2000),
+                          max(1, os.cpu_count() or 1))
+            shards: list[list[str]] = [[] for _ in range(workers)]
+            loads = [0] * workers
+            for group in groups:
+                idx = min(range(workers), key=loads.__getitem__)
+                shards[idx].extend(group)
+                loads[idx] += len(group)
+
+            workdir = CLS_ASSETS / "frame-work"
+            if workdir.exists():
+                drop_dir(workdir)
+            workdir.mkdir(parents=True, exist_ok=True)
+            jobs = []
+            statuses = []
+            for i, keys in enumerate(shards):
+                shard_path = workdir / f"shard-{i}.json"
+                status_path = workdir / f"status-{i}.json"
+                shard_path.write_text(json.dumps(keys, ensure_ascii=False),
+                                      encoding="utf-8")
+                jobs.append((str(w), keys, str(status_path), 256_000_000))
+                statuses.append(status_path)
+
+            # 父进程只保留帧键；资源包对象交给每个子进程各自持有，避免
+            # 同时把数 GB 的已解包大图留在 Web 服务进程里。
+            try:
+                with _WZJS_REGISTRY_LOCK:
+                    _WZJS_REGISTRY_MEMO.pop(str(w), None)
+                root_index.clear()
+                del root_index
+                del reg
+                gc.collect()
+            except NameError:
+                pass
+
+            ex = ProcessPoolExecutor(max_workers=workers)
+            try:
+                pending = {ex.submit(_cls_frame_cache_worker, job) for job in jobs}
+                last_meta = 0
+                while pending:
+                    finished, pending = wait(
+                        pending, timeout=0.5, return_when=FIRST_COMPLETED)
+                    shard_done = 0
+                    for sp in statuses:
+                        try:
+                            shard_done += int(json.loads(
+                                sp.read_text(encoding="utf-8")).get("done") or 0)
+                        except (OSError, ValueError):
+                            pass
+                    done = min(total, max(done, shard_done))
+                    _framejob["done"] = done
+                    _framejob["stage"] = (
+                        f"并行生成素材帧缓存 {done}/{total}（{workers} 路）")
+                    if done - last_meta >= 1000:
+                        write_meta(done, False)
+                        last_meta = done
+                    for fut in finished:
+                        fut.result()
+            finally:
+                ex.shutdown(wait=True, cancel_futures=True)
+            for p in workdir.glob("*"):
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+            try:
+                workdir.rmdir()
+            except OSError:
+                pass
+        write_meta(done, True)
+        _framejob["stage"] = f"素材帧缓存完成：{done} 帧"
+        if log:
+            log(f"怀旧服素材帧缓存完成：{done} 帧 / {assets_written} 个素材")
+    except Exception as exc:                       # noqa: BLE001
+        _framejob["error"] = str(exc)
+    finally:
+        _framejob["running"] = False
+        _frame_cache_lock.release()
+
+
+def c_cls_frame_png(key: str, reg: dict | None = None) -> Path:
+    key = str(key or "")
+    if not key:
+        raise CliError("k 必填", 2)
+    digest = hashlib.sha1(key.encode("utf-8")).hexdigest()
+    hit = _cls_frame_disk_hit(key, digest)
+    if hit is not None:
+        return hit
+    w = _cls_w_dir()
+    if reg is None:
+        reg = _wzjs_registry(w)
+    if key not in reg:
+        raise CliError("怀旧服没有这帧资源", 2)
+    p = CLS_ASSET_FRAMES / digest[:2] / (digest + ".png")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    im = _cls_frame_image(key, reg=reg)
+    if im is None:
+        raise CliError("这帧贴图读取失败", 1)
+    with _cls_frame_lock:
+        if not p.is_file():
+            tmp = p.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+            # 像素画用低压缩级别，换取全库 55 万帧预热时的吞吐。
+            im.save(tmp, format="PNG", compress_level=1)
+            os.replace(tmp, p)
+    return p
+
+
+_CLS_CAT_ALIASES = {"char": "character", "chars": "character",
+                    "monster": "mob", "mobs": "mob", "pets": "pet",
+                    "skills": "skill", "effects": "effect"}
+
+
+def _cls_cat(cat: str) -> str:
+    cat = str(cat or "").strip().lower()
+    cat = _CLS_CAT_ALIASES.get(cat, cat)
+    if cat not in ("character", "mob", "pet", "skill", "effect"):
+        raise CliError("未知怀旧服素材类别（可用 character/mob/pet/skill/effect）", 2)
+    return cat
+
+
+def c_cls_assets(cat: str = "mob", group: str = "", q: str = "") -> dict:
+    """怀旧服素材目录列表；技能不带 group 时同时返回职业卷列表。"""
+    cat = _cls_cat(cat)
+    catalog = _cls_asset_catalog()
+    from vendor.clsassets import list_rows
+    d = list_rows(catalog, cat, group, q)
+    items = d.get("items") or []
+    out = {"cat": cat, "group": group, "count": d.get("count", 0),
+           "groups": d.get("groups") or [], "items": items,
+           "rows": items}
+    if cat == "mob":
+        for row in items:
+            row.update(raw=row["id"], tier="normal", level=0, hp=0, exp=0,
+                       img_ok=bool(row.get("icon_url")))
+    elif cat == "pet":
+        for row in items:
+            row["icon"] = row.get("icon_url") or ""
+    elif cat == "character" and not group:
+        sm = (catalog.get("summary") or {}).get("character", {})
+        out["groups"] = [{"id": k, "count": int(v.get("count") or 0),
+                           "frames": int(v.get("frames") or 0)}
+                          for k, v in sorted((sm.get("groups") or {}).items())]
+    elif cat == "skill" and not group:
+        sm = (catalog.get("summary") or {}).get("skill", {})
+        jobs = [{"id": k, "skills": int(v.get("count") or 0),
+                 "frames": int(v.get("frames") or 0)}
+                for k, v in sorted((sm.get("groups") or {}).items(),
+                                   key=lambda kv: ((0, int(kv[0]))
+                                                   if kv[0].isdigit()
+                                                   else (1, kv[0])))]
+        out["jobs"] = jobs
+        out["items"] = []
+        out["rows"] = []
+    return out
+
+
+def c_cls_asset_detail(cat: str, group: str, ident: str) -> dict:
+    """怀旧服单个素材的动作 / 逐帧元数据。"""
+    cat = _cls_cat(cat)
+    catalog = _cls_asset_catalog()
+    if not group:
+        groups = ((catalog.get("assets") or {}).get(cat) or {})
+        for gname, items in groups.items():
+            if ident in items:
+                group = gname
+                break
+    stamp = str(catalog.get("stamp") or "")
+    d = _cls_detail_cache_read(cat, group, str(ident), stamp)
+    if d is None:
+        w = _cls_w_dir()
+        if w is None:
+            raise CliError("找不到怀旧服数据", 1)
+        reg = _wzjs_registry(w)
+        from vendor.clsassets import asset_detail
+        try:
+            inlinks, inlink_index = ({}, {})
+            if cat == "character":
+                inlinks, inlink_index = _cls_char_inlinks_load(stamp, catalog)
+            d = asset_detail(reg, catalog, cat, group, str(ident),
+                             inlink_reg=inlinks if cat == "character" else None,
+                             inlink_root_index=inlink_index if cat == "character" else None)
+        except KeyError:
+            raise CliError(f"怀旧服没有这个素材：{cat}/{group}/{ident}", 1)
+    return _cls_asset_detail_payload(cat, group, ident, d)
+
+
+def _cls_asset_detail_payload(cat: str, group: str, ident: str, d: dict) -> dict:
+    if cat in ("mob", "pet", "character"):
+        return {
+            **d,
+            "dir": f"怀旧服资源包直接读取 · {d.get('root', '')}",
+            "frames": d.get("frames") or [],
+            "src": "classic",
+        }
+    seqs = []
+    for seq in d.get("seqs") or []:
+        q = dict(seq)
+        q.update(_skill_seq_layer(str(q.get("name") or "")))
+        q["frames"] = [{**fr, "img": fr.get("file") or (fr.get("rel") or "") + ".png"}
+                       for fr in q.get("frames") or []]
+        seqs.append(q)
+    icons = []
+    for ic in d.get("icons") or []:
+        icons.append(ic.get("url") or "")
+    manifest = {"job": group, "id": d.get("id") or str(ident),
+                "name": d.get("name") or "", "seqs": seqs, "icons": icons}
+    return {"job": group, "id": d.get("id") or str(ident),
+            "name": d.get("name") or "",
+            "dir": f"怀旧服资源包直接读取 · {d.get('root', '')}",
+            "count": d.get("count") or 0, "manifest": manifest,
+            "icons": icons, "src": "classic"}
+
+
+_CLS_CHAR_GROUPS = ("skin", "hair", "face", "cap", "coat", "pants",
+                    "longcoat", "shoes", "glove", "cape", "shield", "weapon")
+_CLS_CHAR_ACTIONS = ("stand1", "stand2", "walk1", "walk2", "swingO1",
+                     "swingO2", "swingO3", "swingOF", "jump", "alert")
+
+# 怀旧服人物各动作的参考锚点（与原客户端一致，取自同版本 Character WZ 的
+# body/head map：navel / neck / armHand / handMove / headNeck / headBrow）。
+# 没有这张表时，头发、衣服、鞋、武器都会被错放到身体原点下方。
+_CLS_CHAR_ANCHORS = {
+    "stand1": {
+        0: {"navel": (-8, -21), "neck": (-4, -32), "armHand": (4, -15), "handMove": (0, 0), "headNeck": (0, 15), "headBrow": (-4, -5)},
+        1: {"navel": (-7, -20), "neck": (-4, -32), "armHand": (5, -15), "handMove": (0, 0), "headNeck": (0, 15), "headBrow": (-4, -5)},
+        2: {"navel": (-6, -21), "neck": (-4, -32), "armHand": (6, -15), "handMove": (0, 0), "headNeck": (0, 15), "headBrow": (-4, -5)},
+    },
+    "stand2": {
+        0: {"navel": (-8, -21), "neck": (-4, -32), "armHand": (-3, -21), "handMove": (0, 0), "headNeck": (0, 15), "headBrow": (-4, -5)},
+        1: {"navel": (-7, -20), "neck": (-4, -32), "armHand": (-2, -21), "handMove": (0, 0), "headNeck": (0, 15), "headBrow": (-4, -5)},
+        2: {"navel": (-6, -21), "neck": (-4, -32), "armHand": (-1, -21), "handMove": (0, 0), "headNeck": (0, 15), "headBrow": (-4, -5)},
+    },
+    "walk1": {
+        0: {"navel": (-6, -20), "neck": (-4, -32), "armHand": (7, -17), "handMove": (0, 0), "headNeck": (0, 15), "headBrow": (-4, -5)},
+        1: {"navel": (-6, -20), "neck": (-4, -31), "armHand": (-2, -14), "handMove": (0, 0), "headNeck": (0, 15), "headBrow": (-4, -5)},
+        2: {"navel": (-6, -20), "neck": (-4, -32), "armHand": (7, -16), "handMove": (0, 0), "headNeck": (0, 15), "headBrow": (-4, -5)},
+        3: {"navel": (-6, -18), "neck": (-4, -31), "armHand": (10, -17), "handMove": (0, 0), "headNeck": (0, 15), "headBrow": (-4, -5)},
+    },
+    "walk2": {
+        0: {"navel": (-6, -20), "neck": (-4, -32), "armHand": (-2, -21), "handMove": (0, 0), "headNeck": (0, 15), "headBrow": (-4, -5)},
+        1: {"navel": (-6, -20), "neck": (-4, -31), "armHand": (-3, -20), "handMove": (0, 0), "headNeck": (0, 15), "headBrow": (-4, -5)},
+        2: {"navel": (-6, -20), "neck": (-4, -32), "armHand": (-2, -21), "handMove": (0, 0), "headNeck": (0, 15), "headBrow": (-4, -5)},
+        3: {"navel": (-6, -18), "neck": (-4, -31), "armHand": (-1, -18), "handMove": (0, 0), "headNeck": (0, 15), "headBrow": (-4, -5)},
+    },
+    "swingO1": {
+        0: {"navel": (-1, -16), "neck": (-9, -26), "armHand": (-6, -16), "handMove": (0, 0), "headNeck": (0, 15), "headBrow": (-4, -5)},
+        1: {"navel": (-8, -20), "neck": (-10, -31), "armHand": (-16, -19), "handMove": (0, 0), "headNeck": (0, 15), "headBrow": (-4, -5)},
+        2: {"navel": (-29, -17), "neck": (-37, -25), "armHand": (-10, -36), "handMove": (0, 0), "headNeck": (0, 15), "headBrow": (-4, -5)},
+    },
+    "swingO2": {
+        0: {"navel": (-6, -20), "neck": (-4, -32), "armHand": (-23, -36), "handMove": (0, 0), "headNeck": (0, 15), "headBrow": (-4, -5)},
+        1: {"navel": (-8, -18), "neck": (-13, -30), "armHand": (-29, -19), "handMove": (0, 0), "headNeck": (0, 15), "headBrow": (-4, -5)},
+        2: {"navel": (-11, -16), "neck": (-17, -27), "armHand": (8, -15), "handMove": (0, 0), "headNeck": (0, 15), "headBrow": (-4, -5)},
+    },
+    "swingO3": {
+        0: {"navel": (-8, -16), "neck": (-11, -27), "armHand": (12, -29), "handMove": (0, 0), "headNeck": (0, 15), "headBrow": (-4, -5)},
+        1: {"navel": (-24, -17), "neck": (-31, -28), "armHand": (-44, -20), "handMove": (0, 0), "headNeck": (0, 15), "headBrow": (-4, -5)},
+        2: {"navel": (-30, -16), "neck": (-34, -26), "armHand": (-37, -17), "handMove": (0, 0), "headNeck": (0, 15), "headBrow": (-4, -5)},
+    },
+    "swingOF": {
+        0: {"navel": (-7, -17), "neck": (-14, -26), "armHand": (-7, -17), "handMove": (0, 0), "headNeck": (0, 15), "headBrow": (-4, -5)},
+        1: {"navel": (-13, -31), "neck": (-9, -42), "armHand": (-13, -31), "handMove": (0, 0), "headNeck": (0, 15), "headBrow": (-4, -5)},
+        2: {"navel": (-27, -25), "neck": (-29, -38), "armHand": (-27, -25), "handMove": (0, 0), "headNeck": (0, 15), "headBrow": (-4, -5)},
+        3: {"navel": (-39, -12), "neck": (-52, -21), "armHand": (-19, -25), "handMove": (0, 0), "headNeck": (0, 15), "headBrow": (-4, -5)},
+    },
+    "jump": {
+        0: {"navel": (-5, -18), "neck": (-4, -30), "armHand": (-1, -26), "handMove": (0, 0), "headNeck": (0, 15), "headBrow": (-4, -5)},
+    },
+    "alert": {
+        0: {"navel": (-3, -18), "neck": (-4, -29), "armHand": (3, -14), "handMove": (-11, -20), "headNeck": (0, 15), "headBrow": (-4, -5)},
+        1: {"navel": (-3, -19), "neck": (-4, -30), "armHand": (2, -14), "handMove": (-13, -19), "headNeck": (0, 15), "headBrow": (-4, -5)},
+        2: {"navel": (-3, -20), "neck": (-4, -31), "armHand": (3, -14), "handMove": (-15, -17), "headNeck": (0, 15), "headBrow": (-4, -5)},
+    },
+}
+_CLS_CHAR_DEFAULT_ANCHOR = {"navel": (-8, -21), "neck": (-4, -32), "armHand": (4, -15), "handMove": (0, 0), "headNeck": (0, 15), "headBrow": (-4, -5)}
+# 各部位自身 map 锚点（相对该部位画布原点）；衣身/袖子/裤/鞋/手套/披风各不相同。
+_CLS_CHAR_NAVEL_MAP = {
+    "mail": (-5, 0), "mailArm": (-11, 6), "pants": (-6, -7),
+    "shoes": (-3, -21), "lGlove": (5, -4), "rGlove": (-19, -11),
+    "cape": (-6, 3), "backpack": (-6, 3),
+}
+_CLS_CHAR_ARM_NAVEL = {
+    ("stand1", 0): (-13, -1), ("stand1", 1): (-13, 0), ("stand1", 2): (-13, -1),
+    ("stand2", 0): (-11, 1), ("stand2", 1): (-11, 2), ("stand2", 2): (-10, 1),
+    ("walk1", 0): (-12, 2), ("walk1", 1): (-6, -1), ("walk1", 2): (-12, 2), ("walk1", 3): (-13, 4),
+    ("walk2", 0): (-6, 3), ("walk2", 1): (-5, 2), ("walk2", 2): (-6, 3), ("walk2", 3): (-6, 4),
+    ("swingO1", 0): (5, 2), ("swingO1", 1): (5, 4), ("swingO1", 2): (-8, 18),
+    ("swingO2", 0): (11, 12), ("swingO2", 1): (13, 9), ("swingO2", 2): (-14, 3),
+    ("swingO3", 0): (-14, 10), ("swingO3", 1): (11, 5), ("swingO3", 2): (-2, 1),
+    ("swingOF", 3): (8, -1),
+    ("jump", 0): (-7, 5),
+    ("alert", 0): (-11, 1), ("alert", 1): (-11, 1), ("alert", 2): (-11, -1),
+}
+# 每个动作/帧、每个逻辑层在人物坐标系里的左上角基准（已经合并 navel/neck/brow/
+# hand 等锚点）。实际绘制位置 = 该基准 - (该帧自身的 ox, oy)。
+_CLS_CHAR_LAYER_POS = {
+    "stand1": {
+        0: {"body": (0, 0), "head": (-4, -47), "hair": (-8, -52), "face": (-7, -40), "weapon": (4, -15), "shield": (4, -15), "arm": (5, -20), "mail": (-3, -21), "mailArm": (3, -27), "pants": (-2, -14), "shoes": (-5, 0), "lGlove": (-13, -17), "rGlove": (11, -10), "cape": (-2, -24)},
+        1: {"body": (0, 0), "head": (-4, -47), "hair": (-8, -52), "face": (-7, -40), "weapon": (5, -15), "shield": (5, -15), "arm": (6, -20), "mail": (-5, -21), "mailArm": (4, -27), "pants": (-2, -14), "shoes": (-5, 0), "lGlove": (-14, -15), "rGlove": (11, -10), "cape": (-2, -24)},
+        2: {"body": (0, 0), "head": (-4, -47), "hair": (-8, -52), "face": (-7, -40), "weapon": (6, -15), "shield": (6, -15), "arm": (7, -20), "mail": (-5, -21), "mailArm": (5, -27), "pants": (-2, -14), "shoes": (-5, 0), "lGlove": (-14, -15), "rGlove": (12, -10), "cape": (-2, -24)},
+    },
+    "stand2": {
+        0: {"body": (0, 0), "head": (-4, -47), "hair": (-8, -52), "face": (-7, -40), "weapon": (-3, -21), "shield": (-3, -21), "arm": (3, -22), "mail": (-3, -21), "mailArm": (1, -26), "pants": (-2, -14), "shoes": (-5, 0), "lGlove": (-15, -14), "rGlove": (3, -17), "cape": (-2, -24)},
+        1: {"body": (0, 0), "head": (-4, -47), "hair": (-8, -52), "face": (-7, -40), "weapon": (-2, -21), "shield": (-2, -21), "arm": (4, -22), "mail": (-5, -21), "mailArm": (2, -26), "pants": (-2, -14), "shoes": (-5, 0), "lGlove": (-14, -14), "rGlove": (4, -17), "cape": (-2, -24)},
+        2: {"body": (0, 0), "head": (-4, -47), "hair": (-8, -52), "face": (-7, -40), "weapon": (-1, -21), "shield": (-1, -21), "arm": (4, -22), "mail": (-5, -21), "mailArm": (3, -27), "pants": (-2, -14), "shoes": (-5, 0), "lGlove": (-13, -15), "rGlove": (5, -17), "cape": (-2, -24)},
+    },
+    "walk1": {
+        0: {"body": (0, 0), "head": (-4, -47), "hair": (-8, -52), "face": (-7, -40), "weapon": (7, -17), "shield": (7, -17), "arm": (6, -22), "mail": (-3, -22), "mailArm": (4, -28), "pants": (-1, -13), "shoes": (3, -6), "lGlove": (-15, -20), "rGlove": (14, -13), "cape": (0, -24)},
+        1: {"body": (0, 0), "head": (-4, -46), "hair": (-8, -51), "face": (-7, -39), "weapon": (-2, -14), "shield": (-2, -14), "arm": (0, -19), "mail": (-2, -21), "mailArm": (3, -25), "pants": (-4, -12), "shoes": (-3, -5), "lGlove": (-11, -16), "rGlove": (5, -11), "cape": (1, -23)},
+        2: {"body": (0, 0), "head": (-4, -47), "hair": (-8, -52), "face": (-7, -40), "weapon": (7, -16), "shield": (7, -16), "arm": (6, -22), "mail": (-3, -22), "mailArm": (4, -28), "pants": (-2, -13), "shoes": (-2, -3), "lGlove": (-16, -18), "rGlove": (14, -13), "cape": (1, -24)},
+        3: {"body": (0, 0), "head": (-4, -46), "hair": (-8, -51), "face": (-7, -39), "weapon": (10, -17), "shield": (10, -17), "arm": (7, -22), "mail": (-5, -21), "mailArm": (4, -30), "pants": (-2, -13), "shoes": (-4, -6), "lGlove": (-17, -25), "rGlove": (16, -13), "cape": (2, -23)},
+    },
+    "walk2": {
+        0: {"body": (0, 0), "head": (-4, -47), "hair": (-8, -52), "face": (-7, -40), "weapon": (-2, -21), "shield": (-2, -21), "arm": (0, -23), "mail": (-3, -22), "mailArm": (3, -26), "pants": (-1, -13), "shoes": (3, -6), "lGlove": (-13, -14), "rGlove": (5, -17), "cape": (0, -24)},
+        1: {"body": (0, 0), "head": (-4, -46), "hair": (-8, -51), "face": (-7, -39), "weapon": (-3, -20), "shield": (-3, -20), "arm": (-1, -22), "mail": (-2, -21), "mailArm": (2, -25), "pants": (-4, -12), "shoes": (-3, -5), "lGlove": (-14, -13), "rGlove": (4, -16), "cape": (1, -23)},
+        2: {"body": (0, 0), "head": (-4, -47), "hair": (-8, -52), "face": (-7, -40), "weapon": (-2, -21), "shield": (-2, -21), "arm": (0, -23), "mail": (-3, -22), "mailArm": (3, -26), "pants": (-2, -13), "shoes": (-2, -3), "lGlove": (-13, -14), "rGlove": (5, -17), "cape": (1, -24)},
+        3: {"body": (0, 0), "head": (-4, -46), "hair": (-8, -51), "face": (-7, -39), "weapon": (-1, -18), "shield": (-1, -18), "arm": (0, -22), "mail": (-3, -21), "mailArm": (4, -26), "pants": (-2, -13), "shoes": (-4, -6), "lGlove": (-12, -14), "rGlove": (6, -16), "cape": (2, -23)},
+    },
+    "swingO1": {
+        0: {"body": (0, 0), "head": (-9, -41), "hair": (-13, -46), "face": (-12, -34), "weapon": (-6, -16), "shield": (-6, -16), "arm": (-6, -18), "mail": (1, -19), "mailArm": (-10, -20), "pants": (1, -14), "shoes": (0, -4), "cape": (3, -21)},
+        1: {"body": (0, 0), "head": (-10, -46), "hair": (-14, -51), "face": (-13, -39), "weapon": (-16, -19), "shield": (-16, -19), "arm": (-13, -24), "mail": (-2, -22), "mailArm": (-15, -28), "pants": (-2, -17), "shoes": (3, -3), "lGlove": (4, -20), "rGlove": (-10, -15), "cape": (0, -24)},
+        2: {"body": (0, 0), "head": (-37, -40), "hair": (-41, -45), "face": (-40, -33), "weapon": (-10, -36), "shield": (-10, -36), "arm": (-21, -35), "mail": (-26, -18), "mailArm": (-25, -31), "pants": (-27, -15), "shoes": (-23, -1), "lGlove": (-35, -20), "rGlove": (-6, -33), "cape": (-23, -21)},
+    },
+    "swingO2": {
+        0: {"body": (0, 0), "head": (-4, -47), "hair": (-8, -52), "face": (-7, -40), "weapon": (-23, -36), "shield": (-23, -36), "arm": (-17, -32), "mail": (-3, -21), "mailArm": (-17, -28), "pants": (-2, -15), "shoes": (-6, 0), "lGlove": (-14, -19), "rGlove": (-18, -29), "cape": (3, -24)},
+        1: {"body": (0, 0), "head": (-13, -45), "hair": (-17, -50), "face": (-16, -38), "weapon": (-29, -19), "shield": (-29, -19), "arm": (-21, -27), "mail": (-8, -20), "mailArm": (-22, -24), "pants": (-6, -16), "shoes": (-10, -1), "rGlove": (-23, -23), "cape": (-1, -23)},
+        2: {"body": (0, 0), "head": (-17, -42), "hair": (-21, -47), "face": (-20, -35), "weapon": (8, -15), "shield": (8, -15), "arm": (3, -19), "mail": (-12, -19), "mailArm": (-6, -23), "pants": (-9, -14), "shoes": (-9, 0), "lGlove": (-27, -24), "rGlove": (13, -11), "cape": (-10, -20)},
+    },
+    "swingO3": {
+        0: {"body": (0, 0), "head": (-11, -42), "hair": (-15, -47), "face": (-14, -35), "weapon": (12, -29), "shield": (12, -29), "arm": (6, -26), "mail": (-16, -17), "mailArm": (-3, -24), "pants": (-4, -14), "shoes": (-5, -1), "lGlove": (-32, -21), "rGlove": (16, -23), "cape": (-3, -20)},
+        1: {"body": (0, 0), "head": (-31, -43), "hair": (-35, -48), "face": (-34, -36), "weapon": (-44, -20), "shield": (-44, -20), "arm": (-35, -22), "mail": (-18, -20), "mailArm": (-35, -24), "pants": (-17, -16), "shoes": (-15, -3), "rGlove": (-37, -15), "cape": (-17, -22)},
+        2: {"body": (0, 0), "head": (-34, -41), "hair": (-38, -46), "face": (-37, -34), "weapon": (-37, -17), "shield": (-37, -17), "arm": (-28, -17), "mail": (-24, -19), "mailArm": (-35, -20), "pants": (-24, -14), "shoes": (-22, -4), "cape": (-22, -21)},
+    },
+    "swingOF": {
+        0: {"body": (0, 0), "head": (-14, -41), "hair": (-18, -46), "face": (-17, -34), "weapon": (-7, -17), "shield": (-7, -17), "mail": (-10, -22), "pants": (-9, -13), "shoes": (-10, 0), "lGlove": (-12, -8), "rGlove": (17, -19), "cape": (-20, -22)},
+        1: {"body": (0, 0), "head": (-9, -57), "hair": (-13, -62), "face": (-12, -50), "weapon": (-13, -31), "shield": (-13, -31), "mail": (-16, -37), "mailAcc": (-9, -25), "pants": (-11, -28), "shoes": (-11, -13), "cape": (-31, -35)},
+        2: {"body": (0, 0), "head": (-29, -53), "hair": (-33, -58), "face": (-32, -46), "weapon": (-27, -25), "shield": (-27, -25), "mail": (-33, -29), "pants": (-21, -26), "shoes": (-7, -17), "cape": (-21, -30)},
+        3: {"body": (0, 0), "head": (-52, -36), "hair": (-56, -41), "face": (-55, -29), "weapon": (-19, -25), "shield": (-19, -25), "arm": (-47, -11), "mail": (-44, -20), "mailArm": (-51, -16), "pants": (-43, -13), "shoes": (-41, -3), "lGlove": (-54, -2), "rGlove": (-16, -22), "cape": (-39, -17)},
+    },
+    "jump": {
+        0: {"body": (0, 0), "head": (-4, -45), "hair": (-8, -50), "face": (-7, -38), "weapon": (-1, -26), "shield": (-1, -26), "arm": (2, -23), "mail": (-5, -20), "mailArm": (6, -26), "pants": (-5, -15), "shoes": (-5, -7), "lGlove": (-12, -21), "rGlove": (5, -20), "cape": (0, -22)},
+    },
+    "alert": {
+        0: {"body": (0, 0), "head": (-4, -44), "hair": (-8, -49), "face": (-7, -37), "weapon": (3, -14), "shield": (3, -14), "arm": (8, -19), "mail": (-4, -19), "mailArm": (6, -26), "pants": (-2, -12), "shoes": (-4, 0), "rGlove": (8, -11), "cape": (-2, -21)},
+        1: {"body": (0, 0), "head": (-4, -45), "hair": (-8, -50), "face": (-7, -38), "weapon": (2, -14), "shield": (2, -14), "arm": (8, -20), "mail": (-4, -20), "mailArm": (5, -25), "pants": (-2, -12), "shoes": (-4, 0), "rGlove": (8, -10), "cape": (-2, -22)},
+        2: {"body": (0, 0), "head": (-4, -46), "hair": (-8, -51), "face": (-7, -39), "weapon": (3, -14), "shield": (3, -14), "arm": (8, -19), "mail": (-3, -22), "mailArm": (5, -26), "pants": (-2, -13), "shoes": (-4, 0), "rGlove": (8, -9), "cape": (-2, -23)},
+    },
+}
+# 服装/鞋/手套/披风的最终左上角位置（坐标已经抵消各素材自身的 origin；
+# 这样不同鞋子/衣服即使 origin 不同，脚底/肩线仍然对齐）。
+_CLS_CHAR_DRAW_POS = {
+    "stand1": {
+        0: {"mail": (-14, -30), "mailArm": (0, -31), "pants": (-11, -20), "shoes": (-15, -5), "lGlove": (-16, -21), "rGlove": (0, -19), "cape": (-13, -33)},
+        1: {"mail": (-15, -30), "mailArm": (1, -31), "pants": (-11, -20), "shoes": (-15, -5), "lGlove": (-17, -19), "rGlove": (1, -19), "cape": (-13, -33)},
+        2: {"mail": (-15, -30), "mailArm": (1, -31), "pants": (-11, -20), "shoes": (-15, -5), "lGlove": (-18, -19), "rGlove": (2, -19), "cape": (-13, -33)},
+    },
+    "stand2": {
+        0: {"mail": (-14, -30), "mailArm": (-2, -31), "pants": (-11, -20), "shoes": (-15, -5), "lGlove": (-18, -19), "rGlove": (-8, -26), "cape": (-13, -33)},
+        1: {"mail": (-15, -30), "mailArm": (-1, -31), "pants": (-11, -20), "shoes": (-15, -5), "lGlove": (-17, -19), "rGlove": (-7, -26), "cape": (-13, -33)},
+        2: {"mail": (-15, -30), "mailArm": (0, -31), "pants": (-11, -20), "shoes": (-15, -5), "lGlove": (-16, -19), "rGlove": (-6, -26), "cape": (-13, -33)},
+    },
+    "walk1": {
+        0: {"mail": (-14, -31), "mailArm": (0, -31), "pants": (-10, -20), "shoes": (-2, -11), "lGlove": (-19, -23), "rGlove": (3, -22), "cape": (-11, -33)},
+        1: {"mail": (-13, -30), "mailArm": (0, -30), "pants": (-13, -18), "shoes": (-16, -10), "lGlove": (-14, -21), "rGlove": (-6, -20), "cape": (-10, -32)},
+        2: {"mail": (-14, -31), "mailArm": (0, -31), "pants": (-11, -20), "shoes": (-8, -8), "lGlove": (-19, -23), "rGlove": (3, -22), "cape": (-10, -33)},
+        3: {"mail": (-16, -30), "mailArm": (0, -32), "pants": (-11, -19), "shoes": (-15, -11), "lGlove": (-21, -27), "rGlove": (5, -22), "cape": (-9, -32)},
+    },
+    "walk2": {
+        0: {"mail": (-14, -31), "mailArm": (0, -31), "pants": (-10, -20), "shoes": (-2, -11), "lGlove": (-16, -19), "rGlove": (-6, -26), "cape": (-11, -33)},
+        1: {"mail": (-13, -30), "mailArm": (-1, -30), "pants": (-13, -18), "shoes": (-16, -10), "lGlove": (-17, -18), "rGlove": (-7, -25), "cape": (-10, -32)},
+        2: {"mail": (-14, -31), "mailArm": (0, -31), "pants": (-11, -20), "shoes": (-8, -8), "lGlove": (-16, -19), "rGlove": (-6, -26), "cape": (-10, -33)},
+        3: {"mail": (-14, -30), "mailArm": (1, -30), "pants": (-11, -19), "shoes": (-15, -11), "lGlove": (-15, -19), "rGlove": (-5, -25), "cape": (-9, -32)},
+    },
+    "swingO1": {
+        0: {"mail": (-10, -28), "mailArm": (-13, -25), "pants": (-8, -20), "shoes": (-11, -9), "cape": (-8, -30)},
+        1: {"mail": (-12, -32), "mailArm": (-18, -33), "pants": (-12, -23), "shoes": (-11, -8), "lGlove": (1, -25), "rGlove": (-20, -25), "cape": (-11, -33)},
+        2: {"mail": (-37, -27), "mailArm": (-28, -36), "pants": (-36, -21), "shoes": (-37, -6), "lGlove": (-38, -25), "rGlove": (-17, -42), "cape": (-34, -30)},
+    },
+    "swingO2": {
+        0: {"mail": (-13, -31), "mailArm": (-21, -32), "pants": (-12, -20), "shoes": (-17, -5), "lGlove": (-18, -23), "rGlove": (-28, -39), "cape": (-8, -33)},
+        1: {"mail": (-18, -30), "mailArm": (-25, -29), "pants": (-16, -22), "shoes": (-21, -6), "rGlove": (-33, -33), "cape": (-12, -32)},
+        2: {"mail": (-23, -28), "mailArm": (-9, -28), "pants": (-18, -20), "shoes": (-23, -5), "lGlove": (-30, -29), "rGlove": (2, -20), "cape": (-21, -29)},
+    },
+    "swingO3": {
+        0: {"mail": (-26, -27), "mailArm": (-7, -28), "pants": (-14, -19), "shoes": (-16, -6), "lGlove": (-36, -25), "rGlove": (6, -33), "cape": (-14, -29)},
+        1: {"mail": (-28, -30), "mailArm": (-38, -29), "pants": (-27, -22), "shoes": (-26, -8), "rGlove": (-47, -25), "cape": (-28, -31)},
+        2: {"mail": (-35, -28), "mailArm": (-38, -25), "pants": (-33, -20), "shoes": (-36, -9), "cape": (-33, -30)},
+    },
+    "swingOF": {
+        0: {"mail": (-20, -32), "pants": (-19, -18), "shoes": (-21, -5), "lGlove": (-22, -18), "rGlove": (7, -29), "cape": (-31, -31)},
+        1: {"mail": (-26, -47), "mailAcc": (-20, -30), "pants": (-21, -34), "shoes": (-22, -18), "cape": (-42, -44)},
+        2: {"mail": (-44, -38), "pants": (-30, -32), "shoes": (-21, -22), "cape": (-32, -39)},
+        3: {"mail": (-54, -30), "mailArm": (-55, -20), "pants": (-53, -18), "shoes": (-55, -8), "lGlove": (-58, -6), "rGlove": (-26, -32), "cape": (-50, -26)},
+    },
+    "jump": {
+        0: {"mail": (-15, -30), "mailArm": (2, -30), "pants": (-15, -20), "shoes": (-22, -13), "lGlove": (-16, -25), "rGlove": (-5, -30), "cape": (-11, -31)},
+    },
+    "alert": {
+        0: {"mail": (-14, -29), "mailArm": (2, -30), "pants": (-12, -17), "shoes": (-16, -5), "rGlove": (-3, -20), "cape": (-13, -30)},
+        1: {"mail": (-14, -30), "mailArm": (2, -30), "pants": (-12, -18), "shoes": (-16, -5), "rGlove": (-3, -19), "cape": (-13, -31)},
+        2: {"mail": (-14, -31), "mailArm": (2, -31), "pants": (-11, -19), "shoes": (-16, -5), "rGlove": (-3, -18), "cape": (-13, -32)},
+    },
+}
+_CLS_CHAR_FACE_POS = {
+    "stand1": {0: (-20, -48), 1: (-20, -48), 2: (-20, -48)},
+    "stand2": {0: (-20, -48), 1: (-20, -48), 2: (-20, -48)},
+    "walk1": {0: (-20, -48), 1: (-20, -47), 2: (-20, -48), 3: (-20, -47)},
+    "walk2": {0: (-20, -48), 1: (-20, -47), 2: (-20, -48), 3: (-20, -47)},
+    "swingO1": {0: (-25, -42), 1: (-26, -47), 2: (-53, -41)},
+    "swingO2": {0: (-20, -48), 1: (-29, -46), 2: (-33, -43)},
+    "swingO3": {0: (-27, -43), 1: (-47, -44), 2: (-50, -42)},
+    "swingOF": {0: (-30, -42), 1: (-25, -58), 2: (-45, -54), 3: (-68, -37)},
+    "jump": {0: (-20, -46)},
+    "alert": {0: (-20, -45), 1: (-20, -46), 2: (-20, -47)},
+}
+
+_CLS_CHAR_ANCHOR_INDEX: dict = {"data": None}
+
+
+def _cls_char_anchor_index() -> dict:
+    """读取 vendor/cls_char_anchors.json.gz（WZ 批量抽出的精确 map 索引）。"""
+    if _CLS_CHAR_ANCHOR_INDEX.get("data") is not None:
+        return _CLS_CHAR_ANCHOR_INDEX["data"]
+    p = VENDOR / "cls_char_anchors.json.gz"
+    data: dict = {"v": 0, "anchors": {}, "maps": {}}
+    try:
+        with gzip.open(p, "rt", encoding="utf-8") as f:
+            raw = json.load(f)
+        if isinstance(raw, dict):
+            data = raw
+    except (OSError, ValueError):
+        pass
+    _CLS_CHAR_ANCHOR_INDEX["data"] = data
+    return data
+
+
+def _cls_char_anchor_at(index: dict, skin_id: str, action: str, fid: int) -> dict | None:
+    ax = (((index.get("anchors") or {}).get(str(skin_id or "")) or {})
+          .get(action) or {})
+    row = ax.get(str(fid))
+    if row is None:
+        keys = sorted(ax, key=lambda s: int(s) if s.isdigit() else 0)
+        if keys:
+            lower = [k for k in keys if k.isdigit() and int(k) <= fid]
+            row = ax[lower[-1] if lower else keys[0]]
+    return row if isinstance(row, dict) else None
+
+
+def _cls_char_map_at(index: dict, slot: str, ident: str, anim: str,
+                     frame, layer: str) -> dict | None:
+    item = (((index.get("maps") or {}).get(slot) or {}).get(str(ident or "")))
+    if not isinstance(item, dict):
+        return None
+    if anim in ("default", "backDefault"):
+        row = item.get(anim) or {}
+        m = row.get(layer)
+        if m is None and frame is not None:
+            m = row.get(str(frame))
+        return m if isinstance(m, dict) else None
+    amap = item.get(anim) or {}
+    row = amap.get(str(frame)) if frame is not None else None
+    if not isinstance(row, dict):
+        row = amap.get("0")
+    if not isinstance(row, dict):
+        return None
+    m = row.get(layer)
+    return m if isinstance(m, dict) else None
+
+
+def _cls_char_layer(rec: dict) -> str:
+    """帧逻辑层名：stand1/0/mailArm → mailArm，hairShade/0 → hairShade。"""
+    for seg in reversed(str(rec.get("rel") or "").split("/")):
+        if seg and not seg.isdigit():
+            return seg
+    return ""
+
+
+def _cls_char_layer_ok(slot: str, layer: str) -> bool:
+    low = layer.lower()
+    if slot == "skin":
+        return low in ("body", "arm", "armoverhair")
+    if slot in ("coat", "longcoat"):
+        return "mail" in low and "arm" not in low
+    if slot == "pants":
+        return low.startswith("pants")
+    if slot == "shoes":
+        return low.startswith("shoes")
+    if slot == "glove":
+        return "glove" in low
+    if slot == "cape":
+        return "cape" in low or "backpack" in low
+    if slot == "shield":
+        return low.startswith("shield")
+    if slot == "weapon":
+        return "weapon" in low
+    if slot == "cap":
+        return low.startswith("cap")
+    return False
+
+
+def _cls_char_seq_map(detail: dict, action: str, slot: str) -> dict[int, list[dict]]:
+    """某部件在一个动作里：客户端帧号 → 该帧的多层列表。"""
+    by_frame: dict[int, list[dict]] = {}
+    for fr in detail.get("frames") or []:
+        if fr.get("anim") != action:
+            continue
+        layer = _cls_char_layer(fr)
+        if _cls_char_layer_ok(slot, layer):
+            by_frame.setdefault(int(fr.get("frame") or 0), []).append(fr)
+    return by_frame
+
+
+def _cls_char_action_sequences(detail: dict, action: str, slot: str) -> list[list[dict]] | None:
+    """某部件在一个动作里的有序帧组（同帧多层合在一组）。"""
+    by_frame = _cls_char_seq_map(detail, action, slot)
+    if not by_frame:
+        return None
+    return [by_frame[k] for k in sorted(by_frame)]
+
+
+def _cls_char_static(detail: dict, anim: str, layers: tuple[str, ...]) -> list[dict]:
+    out = []
+    for fr in detail.get("frames") or []:
+        if fr.get("anim") == anim and _cls_char_layer(fr) in layers:
+            out.append(fr)
+    if out:
+        return out
+    if layers:
+        for fr in detail.get("frames") or []:
+            if fr.get("anim") == anim:
+                out.append(fr)
+    return out
+
+
+def _cls_char_z(layer: str, slot: str) -> int:
+    rank = CHAR_ZRANK.get(layer) if "CHAR_ZRANK" in globals() else None
+    if rank is not None:
+        # 经典客户端导出的披风/背包层名只有 cape/backpack，按背后层画，避免遮住身体。
+        if layer in ("cape", "backpack"):
+            return CHAR_ZRANK["backCape"]
+        return rank
+    # 经典客户端的简化层名 → 现代 zmap 对应层
+    alias = {"mail": "mailChest", "lGlove": "glove", "rGlove": "glove"}
+    if "CHAR_ZRANK" in globals() and layer in alias:
+        return CHAR_ZRANK[alias[layer]]
+    fallback = {"cape": 40, "body": 62, "pants": 70, "shoes": 69,
+                "coat": 78, "longcoat": 78, "glove": 100, "shield": 95,
+                "weapon": 96, "head": 102, "face": 110, "hair": 112,
+                "cap": 114}
+    if layer.startswith("back"):
+        return 25
+    return fallback.get(slot, 90)
+
+
+def _cls_char_detail_map(catalog: dict, spec: dict) -> dict[str, dict]:
+    out: dict[str, dict] = {}
+    for slot in _CLS_CHAR_GROUPS:
+        ident = str(spec.get(slot) or "")
+        if not ident:
+            continue
+        group = "skin" if slot == "skin" else slot
+        items = (((catalog.get("assets") or {}).get("character") or {}).get(group) or {})
+        if ident not in items:
+            raise CliError(f"怀旧服人物没有这个部件：{group}/{ident}", 1)
+        out[slot] = c_cls_asset_detail("character", group, ident)
+    return out
+
+
+def _cls_char_actions_for(spec: dict, details: dict[str, dict]) -> list[str]:
+    fits = []
+    for action in _CLS_CHAR_ACTIONS:
+        body = _cls_char_action_sequences(details.get("skin") or {}, action, "skin")
+        if not body:
+            continue
+        ok = True
+        for slot, d in details.items():
+            if slot in ("skin", "hair", "face"):
+                continue
+            if not _cls_char_action_sequences(d, action, slot):
+                ok = False
+                break
+        if ok:
+            fits.append(action)
+    return fits
+
+
+def _cls_char_geom(fr: dict, slot: str, action: str, index: int) -> tuple[int, int]:
+    """按客户端锚点把部件帧放到人物坐标系 (0,0 = body 原点) 的左上角。"""
+    ox, oy = int(fr.get("ox") or 0), int(fr.get("oy") or 0)
+    layer = _cls_char_layer(fr)
+    idx = _cls_char_anchor_index()
+    an = _cls_char_anchor_at(idx, str(fr.get("_skin") or ""), action, index)
+    mp = _cls_char_map_at(idx, slot, str(fr.get("_ident") or ""),
+                          str(fr.get("anim") or ""), fr.get("frame"), layer)
+    if an:
+        nav, neck = an["navel"], an["neck"]
+        hn, hb, hand = an["headNeck"], an["headBrow"], an["armHand"]
+        if slot == "skin" and layer in ("body", "arm", "armOverHair") and mp is not None:
+            nav_map = mp.get("navel") or (nav if layer == "body" else [0, 0])
+            return nav[0] - nav_map[0] - ox, nav[1] - nav_map[1] - oy
+        if slot == "skin" and layer == "head":
+            return neck[0] - hn[0] - ox, neck[1] - hn[1] - oy
+        if slot in ("hair", "face", "cap") and mp is not None and "brow" in mp:
+            brow = mp["brow"]
+            rx = neck[0] - hn[0] + hb[0]
+            ry = neck[1] - hn[1] + hb[1]
+            return rx - brow[0] - ox, ry - brow[1] - oy
+        if slot in ("coat", "longcoat", "pants", "shoes", "glove", "cape") \
+                and mp is not None and "navel" in mp:
+            nav_map = mp["navel"]
+            return nav[0] - nav_map[0] - ox, nav[1] - nav_map[1] - oy
+        if slot in ("weapon", "shield") and mp is not None:
+            if "handMove" in mp:
+                hm = an.get("handMove") or [0, 0]
+                a = mp["handMove"]
+                return hm[0] - a[0] - ox, hm[1] - a[1] - oy
+            if "hand" in mp:
+                a = mp["hand"]
+                return hand[0] - a[0] - ox, hand[1] - a[1] - oy
+            if "navel" in mp:
+                a = mp["navel"]
+                return nav[0] - a[0] - ox, nav[1] - a[1] - oy
+    key = layer
+    if key.startswith("backHair") or key.startswith("hair"):
+        key = "hair"
+    elif key.startswith("cap"):
+        key = "hair"
+    elif key.startswith("backpack"):
+        key = "cape"
+    elif key.startswith("mailAcc") or key == "backMailChest":
+        key = "mail"
+
+    if slot == "face" and layer == "face":
+        ftable = _CLS_CHAR_FACE_POS.get(action) or {}
+        frow = ftable.get(index)
+        if frow is None and ftable:
+            fkeys = sorted(ftable)
+            lower = [k for k in fkeys if k <= index]
+            frow = ftable[lower[-1] if lower else fkeys[0]]
+        if frow:
+            return int(frow[0]), int(frow[1])
+
+    # 发型图是紧贴发丝裁出来的：高发型/长刘海不能直接减 origin，否则刘海会
+    # 低到盖住眼睛。这里按画布高度还原原客户端的 brow 偏移，让高发顶向上长。
+    if slot == "hair" and layer in ("hair", "hairOverHead"):
+        atable = _CLS_CHAR_ANCHORS.get(action) or {}
+        an = atable.get(index) or atable.get(0) or _CLS_CHAR_DEFAULT_ANCHOR
+        neck, hn, hb = an["neck"], an["headNeck"], an["headBrow"]
+        rx = neck[0] - hn[0] + hb[0]
+        ry = neck[1] - hn[1] + hb[1]
+        h = int(fr.get("h") or 0)
+        extra_y = max(0, h - (28 if layer == "hairOverHead" else 24))
+        return rx - ox, ry - (oy + extra_y)
+
+    # 服装类用「最终落点」：不同衣服/鞋子的 origin 差别很大（例如布鞋 oy=-16、
+    # 长靴 oy=5），直接减 origin 会把鞋子甩到脚底下面；客户端 map 锚点的作用
+    # 正好是抵消这个 origin 差异，所以这里使用已抵消后的统一落点。
+    if slot in ("coat", "longcoat", "pants", "shoes", "glove", "cape"):
+        dtable = _CLS_CHAR_DRAW_POS.get(action) or {}
+        drow = dtable.get(index)
+        if drow is None and dtable:
+            keys = sorted(dtable)
+            lower = [k for k in keys if k <= index]
+            drow = dtable[lower[-1] if lower else keys[0]]
+        d = (drow or {}).get(key)
+        if d is not None:
+            return int(d[0]), int(d[1])
+
+    table = _CLS_CHAR_LAYER_POS.get(action) or {}
+    row = table.get(index)
+    if row is None and table:
+        keys = sorted(table)
+        lower = [k for k in keys if k <= index]
+        row = table[lower[-1] if lower else keys[0]]
+    row = row or {}
+    p = row.get(key)
+    if p is None and slot in ("hair", "face", "cap"):
+        p = row.get("hair")
+    if p is None and slot == "skin" and layer == "body":
+        p = row.get("body", (0, 0))
+    if p is not None:
+        return int(p[0]) - ox, int(p[1]) - oy
+
+    table = _CLS_CHAR_ANCHORS.get(action) or {}
+    an = table.get(index) or table.get(0) or _CLS_CHAR_DEFAULT_ANCHOR
+    navel, neck = an["navel"], an["neck"]
+    head_neck, head_brow = an["headNeck"], an["headBrow"]
+
+    if slot == "skin" and layer == "body":
+        return -ox, -oy
+    if slot == "skin" and layer in ("arm", "armOverHair"):
+        mp = _CLS_CHAR_ARM_NAVEL.get((action, index)) or (0, 0)
+        return navel[0] - mp[0] - ox, navel[1] - mp[1] - oy
+    if slot == "skin":                       # front/head
+        return neck[0] - head_neck[0] - ox, neck[1] - head_neck[1] - oy
+    if slot in ("hair", "face", "cap"):
+        brow = (0, 0) if slot in ("hair", "cap") else (-1, -12)
+        rx = neck[0] - head_neck[0] + head_brow[0]
+        ry = neck[1] - head_neck[1] + head_brow[1]
+        return rx - brow[0] - ox, ry - brow[1] - oy
+    if slot in ("coat", "longcoat", "pants", "shoes", "glove", "cape"):
+        mp = _CLS_CHAR_NAVEL_MAP.get(layer, (0, 0))
+        return navel[0] - mp[0] - ox, navel[1] - mp[1] - oy
+    if slot in ("weapon", "shield"):
+        hand = an.get("armHand") or (0, 0)
+        return hand[0] - ox, hand[1] - oy
+    return -ox, -oy
+
+
+def _cls_char_timeline(details: dict[str, dict], action: str) -> tuple[list[list[dict]], int]:
+    body_map = _cls_char_seq_map(details.get("skin") or {}, action, "skin")
+    if not body_map:
+        raise CliError(f"这套人物没有动作：{action}", 1)
+    body_ids = sorted(body_map)
+    n = len(body_ids)
+    head = _cls_char_static(details.get("skin") or {}, "front", ("head",))
+    face = _cls_char_static(details.get("face") or {}, "default", ("face",))
+    hair = details.get("hair") or {}
+    back = _cls_char_static(hair, "backDefault", ("backHair",))
+    front = _cls_char_static(hair, "default", ("hair", "hairOverHead"))
+    skin_ident = str((details.get("skin") or {}).get("id") or "")
+    face_ident = str((details.get("face") or {}).get("id") or "")
+    hair_ident = str(hair.get("id") or "")
+    extra = []
+    for slot, d in details.items():
+        if slot not in ("skin", "hair", "face"):
+            smap = _cls_char_seq_map(d, action, slot)
+            if smap:
+                extra.append((slot, smap, str(d.get("id") or "")))
+    out: list[list[dict]] = []
+    for i, fid in enumerate(body_ids):
+        items: list[tuple[dict, str, str]] = [
+            (fr, "skin", skin_ident) for fr in body_map[fid]]
+        if action not in ("rope", "ladder"):
+            items += [(fr, "skin", skin_ident) for fr in head]
+            items += [(fr, "face", face_ident) for fr in face]
+            items += [(fr, "hair", hair_ident) for fr in front]
+        items += [(fr, "hair", hair_ident) for fr in back]
+        for slot, smap, ident in extra:
+            row = smap.get(fid)
+            if row is None:
+                keys = sorted(smap)
+                lower = [k for k in keys if k <= fid]
+                row = smap[lower[-1] if lower else keys[0]]
+            items += [(fr, slot, ident) for fr in row]
+        layers = []
+        for fr, slot, ident in items:
+            wrapped = {**fr, "_slot": slot, "_ident": ident, "_skin": skin_ident}
+            dx, dy = _cls_char_geom(wrapped, slot, action, fid)
+            layers.append({**wrapped, "_dx": dx, "_dy": dy})
+        layers.sort(key=lambda fr: (_cls_char_z(_cls_char_layer(fr), fr.get("_slot") or ""),
+                                    int(fr.get("_dy") or 0)))
+        out.append(layers)
+    return out, n
+
+
+def _cls_char_compose(spec: dict, action: str = "") -> dict:
+    from PIL import Image
+    catalog = _cls_asset_catalog()
+    details = _cls_char_detail_map(catalog, spec)
+    fits = _cls_char_actions_for(spec, details)
+    if not fits:
+        raise CliError("这套人物没有共同可播放的动作", 1)
+    action = action if action in fits else fits[0]
+    timeline, n = _cls_char_timeline(details, action)
+    flat = [fr for frame in timeline for fr in frame]
+    minx = min(int(fr.get("_dx") or 0) for fr in flat)
+    miny = min(int(fr.get("_dy") or 0) for fr in flat)
+    maxx = max(int(fr.get("_dx") or 0) + int(fr.get("w") or 0) for fr in flat)
+    maxy = max(int(fr.get("_dy") or 0) + int(fr.get("h") or 0) for fr in flat)
+    bw, bh = max(1, maxx - minx), max(1, maxy - miny)
+    stamp = str(catalog.get("stamp") or "")
+    sig = json.dumps({"stamp": stamp, "cv": 10, "spec": spec, "action": action},
+                     ensure_ascii=False, sort_keys=True)
+    digest = hashlib.sha1(sig.encode("utf-8")).hexdigest()
+    outdir = CLS_CHAR_COMPOSITES / digest[:2] / digest
+    outdir.mkdir(parents=True, exist_ok=True)
+    frames = []
+    for i, layers in enumerate(timeline):
+        p = outdir / f"{i:03d}.png"
+        if not p.is_file():
+            canvas = Image.new("RGBA", (bw, bh), (0, 0, 0, 0))
+            for fr in layers:
+                src = _cls_frame_disk_hit(str(fr.get("img_key") or fr.get("key") or ""))
+                if src is None:
+                    src = c_cls_frame_png(str(fr.get("img_key") or fr.get("key") or ""))
+                with Image.open(src) as im:
+                    canvas.alpha_composite(im.convert("RGBA"),
+                                           (int(fr.get("_dx") or 0) - minx,
+                                            int(fr.get("_dy") or 0) - miny))
+            tmp = p.with_suffix(f".{os.getpid()}.tmp")
+            canvas.save(tmp, format="PNG", compress_level=1)
+            os.replace(tmp, p)
+        frames.append({"action": action, "index": i, "w": bw, "h": bh,
+                       "ox": -minx, "oy": -miny, "delay": 120,
+                       "url": f"/api/cls/character/frame?d={digest}&i={i}"})
+    return {"spec": spec, "action": action, "actions": fits,
+            "count": n, "frames": frames, "digest": digest,
+            "bounds": {"x": minx, "y": miny, "w": bw, "h": bh}}
+
+
+def _cls_char_pick(catalog: dict, group: str, slot: str, action: str,
+                   rows: list[dict], rng) -> tuple[str, str, dict] | None:
+    rows = list(rows)
+    rng.shuffle(rows)
+    for ent in rows:
+        ident = str(ent.get("id") or "")
+        if not ident:
+            continue
+        try:
+            d = c_cls_asset_detail("character", group, ident)
+        except CliError:
+            continue
+        if slot == "face":
+            visible = bool(_cls_char_static(d, "default", ("face",)))
+        else:
+            visible = bool(_cls_char_action_sequences(d, action, slot))
+        if visible:
+            return ident, str(ent.get("name") or ""), d
+    return None
+
+
+def c_cls_character_random(action: str = "") -> dict:
+    import random
+    rng = random.SystemRandom()
+    catalog = _cls_asset_catalog()
+    groups = ((catalog.get("assets") or {}).get("character") or {})
+
+    def rows(group: str) -> list[dict]:
+        return [{"id": ident, **(ent or {})}
+                for ident, ent in (groups.get(group) or {}).items()]
+
+    want = action if action in _CLS_CHAR_ACTIONS else rng.choices(
+        ["stand1", "stand2", "walk1", "swingO1"], [5, 2, 2, 3])[0]
+    skin = _cls_char_pick(catalog, "skin", "skin", want, rows("skin"), rng)
+    if skin is None:
+        raise CliError("怀旧服人物缺少肤色素材", 1)
+    gender = rng.choice(["male", "female"])
+    face_rows = [x for x in rows("face")
+                 if ("男" in str(x.get("name") or "")) == (gender == "male")]
+    face = _cls_char_pick(catalog, "face", "face", want, face_rows, rng)
+    hair_rows = rows("hair")
+    rng.shuffle(hair_rows)
+    hair = None
+    for ent in hair_rows:
+        try:
+            d = c_cls_asset_detail("character", "hair", str(ent["id"]))
+        except CliError:
+            continue
+        if _cls_char_static(d, "default", ("hair", "hairOverHead")):
+            hair = (str(ent["id"]), str(ent.get("name") or ""), d)
+            break
+    if hair is None or face is None:
+        raise CliError("怀旧服人物缺少脸/发型素材", 1)
+    spec = {"skin": skin[0], "hair": hair[0], "face": face[0], "gender": gender,
+            "cap": "", "coat": "", "pants": "", "longcoat": "",
+            "shoes": "", "glove": "", "cape": "", "shield": "", "weapon": ""}
+    items = {"skin": {"id": skin[0], "name": skin[1]},
+             "hair": {"id": hair[0], "name": hair[1]},
+             "face": {"id": face[0], "name": face[1]}}
+    chosen_long = rng.random() < .25
+    slots = ("longcoat",) if chosen_long else ("coat", "pants")
+    for slot in slots:
+        picked = _cls_char_pick(catalog, slot, slot, want, rows(slot), rng)
+        if picked is None and slot == "longcoat":
+            chosen_long = False
+            slots = ("coat", "pants")
+            picked = _cls_char_pick(catalog, slot, slot, want, rows(slot), rng)
+        if picked is None:
+            raise CliError(f"怀旧服没有可用于 {want} 的 {slot} 素材", 1)
+        spec[slot] = picked[0]
+        items[slot] = {"id": picked[0], "name": picked[1]}
+    for slot in ("shoes", "glove", "cape", "weapon"):
+        picked = _cls_char_pick(catalog, slot, slot, want, rows(slot), rng)
+        if picked is None:
+            raise CliError(f"怀旧服没有可用于 {want} 的 {slot} 素材", 1)
+        spec[slot] = picked[0]
+        items[slot] = {"id": picked[0], "name": picked[1]}
+    if rng.random() < .22:
+        picked = _cls_char_pick(catalog, "cap", "cap", want, rows("cap"), rng)
+        if picked:
+            spec["cap"] = picked[0]
+            items["cap"] = {"id": picked[0], "name": picked[1]}
+    if rng.random() < .18:
+        picked = _cls_char_pick(catalog, "shield", "shield", want, rows("shield"), rng)
+        if picked:
+            spec["shield"] = picked[0]
+            items["shield"] = {"id": picked[0], "name": picked[1]}
+    out = _cls_char_compose(spec, want)
+    out.update(items=items, gender=gender,
+               gender_label="男" if gender == "male" else "女")
+    return out
+
+
+def c_cls_character_compose(spec: dict, action: str = "") -> dict:
+    spec = {k: str((spec or {}).get(k) or "")
+            for k in (*_CLS_CHAR_GROUPS, "gender")}
+    return _cls_char_compose(spec, str(action or ""))
+
+
+def c_cls_character_frame(digest: str, index: int) -> Path:
+    digest = str(digest or "")
+    if not re.fullmatch(r"[0-9a-f]{40}", digest):
+        raise CliError("character frame digest 不合法", 2)
+    p = CLS_CHAR_COMPOSITES / digest[:2] / digest / f"{max(0, int(index)):03d}.png"
+    if not p.is_file():
+        raise CliError("人物合成帧不存在", 1)
+    return p
+
+
+def c_cls_character_export(spec: dict, action: str = "") -> dict:
+    d = c_cls_character_compose(spec, action)
+    digest = d.get("digest") or ""
+    src = CLS_CHAR_COMPOSITES / digest[:2] / digest
+    outdir = EXPORTS / "chars" / "classic" / ("random_" + digest[:10])
+    if outdir.exists():
+        drop_dir(outdir)
+    outdir.mkdir(parents=True, exist_ok=True)
+    for i in range(int(d.get("count") or 0)):
+        p = src / f"{i:03d}.png"
+        if p.is_file():
+            (outdir / p.name).write_bytes(p.read_bytes())
+    (outdir / "manifest.json").write_text(
+        json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
+    return {"dir": str(outdir), "count": int(d.get("count") or 0),
+            "preview": str(outdir / "000.png"),
+            "preview_url": "/exports/chars/classic/random_" + digest[:10] + "/000.png"}
+
+
+def _safe_path_rel(value: str) -> str:
+    parts = [p for p in re.split(r"[/\\]+", str(value or "")) if p not in ("", ".", "..")]
+    return "/".join(parts)
+
+
+def _cls_asset_outdir(cat: str, group: str, ident: str, name: str, bulk: bool = False) -> Path:
+    safe = re.sub(r"[^0-9A-Za-z_\-\u4e00-\u9fff]+", "_", str(name or "")).strip("_")
+    ident_safe = _safe_path_rel(ident).replace("/", "_") or "asset"
+    folder = f"{ident_safe}_{safe}" if bulk and safe else ident_safe
+    if cat == "mob":
+        return EXPORTS / "mobs" / folder
+    if cat == "pet":
+        return EXPORTS / "pets" / folder
+    if cat == "skill":
+        gsafe = _safe_path_rel(group).replace("/", "_") or "skill"
+        return EXPORTS / "skills" / gsafe / folder
+    if cat == "character":
+        gsafe = _safe_path_rel(group).replace("/", "_") or "part"
+        return EXPORTS / "chars" / "classic" / gsafe / folder
+    gsafe = _safe_path_rel(group).replace("/", "_") or "effect"
+    return EXPORTS / "effects" / gsafe / folder
+
+
+def _cls_export_one(cat: str, group: str, ident: str, layer: str = "",
+                    bulk: bool = False) -> dict:
+    cat = _cls_cat(cat)
+    detail = c_cls_asset_detail(cat, group, ident)
+    if cat in ("skill", "effect"):
+        seqs = detail.get("manifest", {}).get("seqs") or []
+        if layer:
+            seqs = [q for q in seqs if q.get("layer") == layer]
+        frames = [{**fr, "anim": q.get("name") or "", "seq": q.get("name") or ""}
+                  for q in seqs for fr in q.get("frames") or []]
+    else:
+        frames = list(detail.get("frames") or [])
+    if not frames:
+        if layer:
+            return {"dir": "", "count": 0, "category": cat,
+                    "group": group, "id": ident,
+                    "name": detail.get("name") or "", "seqs": [], "pngs": []}
+        raise CliError("这个素材没有可导出的帧", 1)
+    outdir = _cls_asset_outdir(cat, group, ident, detail.get("name") or "", bulk=bulk)
+    if outdir.exists():
+        drop_dir(outdir)
+    outdir.mkdir(parents=True, exist_ok=True)
+    written = []
+    for fr in frames:
+        key = fr.get("img_key") or fr.get("key") or ""
+        if not key:
+            continue
+        rel = _safe_path_rel(fr.get("file") or (fr.get("rel") or "") + ".png")
+        if not rel:
+            continue
+        dst = outdir / rel
+        hit = _cls_frame_disk_hit(key)
+        if hit is not None:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(hit.read_bytes())
+            written.append((fr, rel))
+            continue
+        im = _cls_frame_image(key)
+        if im is None:
+            continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        im.save(dst, format="PNG")
+        written.append((fr, rel))
+    if not written:
+        raise CliError("所有帧都读取失败", 1)
+    manifest = {"version": 1, "source": "classic", "category": cat,
+                "group": group, "id": ident, "name": detail.get("name") or "",
+                "stamp": _cls_asset_catalog().get("stamp") or "",
+                "count": len(written), "frames": []}
+    for fr, rel in written:
+        manifest["frames"].append({
+            "anim": fr.get("anim") or "", "frame": fr.get("frame") or 0,
+            "file": rel, "w": fr.get("w") or 0, "h": fr.get("h") or 0,
+            "ox": fr.get("ox") or 0, "oy": fr.get("oy") or 0,
+            "delay": fr.get("delay") or 120,
+        })
+    if cat == "skill":
+        kept = set(q.get("name") for q in seqs)
+        manifest["seqs"] = [q for q in detail.get("manifest", {}).get("seqs") or []
+                            if q.get("name") in kept]
+    (outdir / "manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
+    csv_path = outdir / "manifest.csv"
+    with csv_path.open("w", encoding="utf-8-sig", newline="") as fh:
+        wr = csv.writer(fh)
+        if cat == "mob":
+            wr.writerow(["mob", "anim", "frame", "file", "w", "h", "ox", "oy", "delay"])
+            for fr, rel in written:
+                wr.writerow([ident, fr.get("anim") or "", fr.get("frame") or 0, rel,
+                             fr.get("w") or 0, fr.get("h") or 0,
+                             fr.get("ox") or 0, fr.get("oy") or 0,
+                             fr.get("delay") or 120])
+        elif cat == "pet":
+            wr.writerow(["id", "name", "anim", "frame", "file", "w", "h",
+                         "ox", "oy", "delay"])
+            for fr, rel in written:
+                wr.writerow([ident, detail.get("name") or "", fr.get("anim") or "",
+                             fr.get("frame") or 0, rel, fr.get("w") or 0,
+                             fr.get("h") or 0, fr.get("ox") or 0,
+                             fr.get("oy") or 0, fr.get("delay") or 120])
+        else:
+            wr.writerow(["group", "id", "name", "anim", "frame", "file",
+                         "w", "h", "ox", "oy", "delay"])
+            for fr, rel in written:
+                wr.writerow([group, ident, detail.get("name") or "",
+                             fr.get("anim") or "", fr.get("frame") or 0, rel,
+                             fr.get("w") or 0, fr.get("h") or 0,
+                             fr.get("ox") or 0, fr.get("oy") or 0,
+                             fr.get("delay") or 120])
+    return {"dir": str(outdir), "count": len(written),
+            "category": cat, "group": group, "id": ident,
+            "name": detail.get("name") or "",
+            "seqs": [q.get("name") for q in (seqs if cat in ("skill", "effect") else [])
+                     if q.get("name")],
+            "pngs": ["/exports/" + (outdir / rel).relative_to(EXPORTS).as_posix()
+                     for _, rel in written[:200]]}
+
+
+def c_cls_asset_export(cat: str, group: str = "", ident: str = "",
+                       layer: str = "") -> dict:
+    with _assetx_lock:
+        return _cls_export_one(cat, group, ident, layer=layer)
+
+
+def c_cls_assets_export_all_start(cat: str, group: str = "") -> dict:
+    cat = _cls_cat(cat)
+    catalog = _cls_asset_catalog()
+    groups = ((catalog.get("assets") or {}).get(cat) or {})
+    if group:
+        groups = {group: groups.get(group) or {}}
+    todo = [(gname, ident, int(ent.get("frames") or 0))
+            for gname, items in groups.items() for ident, ent in items.items()]
+    with _assetx_lock:
+        if _assetxjob["running"]:
+            raise CliError("已有怀旧服素材导出任务", 1)
+        if not todo:
+            raise CliError("这个类别没有素材", 1)
+        total = sum(n for _, _, n in todo)
+        from vendor.clsassets import CATEGORY_LABELS
+        _assetxjob.update(running=True, error="", done=0, total=max(1, total),
+                          stage=f"导出怀旧服{CATEGORY_LABELS.get(cat, cat)}…",
+                          result=None)
+
+    def work():
+        try:
+            files = 0
+            dirs = []
+            for gname, ident, nframes in todo:
+                with _assetx_lock:
+                    try:
+                        r = _cls_export_one(cat, gname, ident, bulk=True)
+                        files += int(r.get("count") or 0)
+                        dirs.append(r.get("dir") or "")
+                    except Exception:          # noqa: BLE001 - 单个素材失败不中断全库
+                        pass
+                _assetxjob["done"] = min(_assetxjob["total"],
+                                         _assetxjob["done"] + nframes)
+            _assetxjob["result"] = {"count": files, "assets": len(todo),
+                                    "dir": str(EXPORTS), "dirs": dirs[:20]}
+            _assetxjob["stage"] = f"完成：{files} 帧"
+        except Exception as exc:           # noqa: BLE001
+            _assetxjob["error"] = str(exc)
+        finally:
+            _assetxjob["running"] = False
+
+    threading.Thread(target=work, daemon=True).start()
+    return {"started": True, "assets": len(todo), "frames": total}
+
+
 # ---------------------------------------------------------------- 掉落物（图鉴 + 地图合成）
 
 CLS_ICONS = CACHE / "cls-icons"          # 掉落物图标 PNG + index.json
+CLS_ICONS_VER = 2                         # 2 = 区分 1×1 占位图标与真实失败
 _ICON_CAT = {1: "equip", 2: "consume", 3: "install", 4: "etc", 5: "pet"}
 _drops_cache: dict = {}
 _itemnames_cache: dict = {}
 _iconsjob: dict = {"running": False, "error": "", "done": 0, "total": 0, "stage": ""}
 _icons_lock = threading.Lock()
+_icons_file_hash_memo: dict = {}
 
 
 def _drops() -> dict:
@@ -2206,12 +3884,24 @@ def _cls_icons_stamp() -> str:
     parts = []
     try:
         with gzip.open(WZJS_REG, "rt", encoding="utf-8") as f:
-            parts.append(f"reg:{json.load(f).get('stamp', '')}")
+            # 注册表有 60 万条、几十 MB；这里只要顶层的 stamp。读前 1 KB
+            # 就够，避免每次 /api/state 都把整张注册表解压一遍（首屏会卡
+            # 好几秒），真正需要帧数据时再完整加载。
+            head = f.read(1024)
+        m = re.search(r'"stamp"\s*:\s*"([^"]*)"', head)
+        parts.append(f"reg:{m.group(1) if m else ''}")
     except (OSError, ValueError):
         parts.append("reg:none")
     for p in (VENDOR / "drops.json", VENDOR / "itemnames.json"):
         try:
-            parts.append(f"{p.name}:{p.stat().st_mtime:.0f}")
+            st = p.stat()
+            key = (p.name, st.st_size)
+            digest = _icons_file_hash_memo.get(key)
+            if digest is None:
+                digest = hashlib.sha1(p.read_bytes()).hexdigest()[:16]
+                _icons_file_hash_memo[key] = digest
+            # 打包后每次启动都会解到新的临时目录，mtime 不稳定；用内容哈希。
+            parts.append(f"{p.name}:{digest}")
         except OSError:
             parts.append(f"{p.name}:none")
     return "|".join(parts)
@@ -2220,9 +3910,20 @@ def _cls_icons_stamp() -> str:
 def _cls_icons_ready() -> bool:
     try:
         d = json.loads((CLS_ICONS / "index.json").read_text(encoding="utf-8"))
-        return bool(d.get("icons")) and d.get("stamp") == _cls_icons_stamp()
+        return (d.get("ver") == CLS_ICONS_VER and bool(d.get("icons"))
+                and d.get("stamp") == _cls_icons_stamp())
     except (OSError, ValueError):
         return False
+
+
+def _cls_icons_state() -> dict:
+    return {"dir": str(_cls_w_dir()) if _cls_w_dir() else None,
+            "ready": _cls_icons_ready(),
+            "building": _iconsjob["running"],
+            "done": _iconsjob.get("done", 0),
+            "total": _iconsjob.get("total", 0),
+            "stage": _iconsjob.get("stage", ""),
+            "error": _iconsjob.get("error", "")}
 
 
 def _cls_icons_build(log=None) -> None:
@@ -2266,14 +3967,21 @@ def _cls_icons_build(log=None) -> None:
         from vendor.clsmap import BundleTex
         tex = BundleTex(w)
         icons: dict[str, dict] = {}
-        miss = 0
+        placeholders: set[str] = set()
+        failed: set[str] = set()
         for k in todo:
             iid = k.split("/")[-3]
             png = CLS_ICONS / f"{iid}.png"
             try:
                 if not png.is_file():
                     im = tex.frame(reg[k])
-                    if im is not None and im.width > 1 and im.height > 1:
+                    if im is None:
+                        failed.add(iid)
+                    elif im.width <= 1 or im.height <= 1:
+                        # 客户端里有一部分未启用道具的 icon 就是 1×1 占位矩形，
+                        # 不是提取失败，不进图鉴即可。
+                        placeholders.add(iid)
+                    else:
                         im.save(png)
                 if png.is_file():
                     # 类别看**真实 id** 首位（zfill8 的 "02000000" 首位是 0，会全成 other）
@@ -2282,12 +3990,14 @@ def _cls_icons_build(log=None) -> None:
                         "n": (names.get(iid) or {}).get("name", ""),
                         "c": cat,
                         "m": sorted(rev.get(int(iid), []))}
-                else:
-                    miss += 1
+                elif iid not in placeholders:
+                    failed.add(iid)
             except Exception:                     # noqa: BLE001
-                miss += 1
+                failed.add(iid)
             _iconsjob["done"] += 1
-        idx = {"stamp": _cls_icons_stamp(), "icons": icons}
+        idx = {"ver": CLS_ICONS_VER, "stamp": _cls_icons_stamp(), "icons": icons,
+               "placeholders": sorted(placeholders),
+               "failed": sorted(failed)}
         # ---- 金币掉落贴图（Item/Special/0900/0900000X/info/iconRaw/N，4 帧旋转动画）----
         # 客户端 MapDrops.cpp：>49 金币 / >99 捆 / >999 袋，掉落合成按金额选档。
         # 帧键是 …/iconRaw/N（不以 info/icon 结尾），上面主循环扫不到，单独提。
@@ -2314,8 +4024,11 @@ def _cls_icons_build(log=None) -> None:
         tmp = CLS_ICONS / "index.tmp"
         tmp.write_text(json.dumps(idx, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, CLS_ICONS / "index.json")
-        msg = (f"掉落物图标库完成：{len(icons)} 个图标"
-               + (f"（{miss} 个取图失败）" if miss else ""))
+        msg = f"掉落物图标库完成：{len(icons)} 个图标"
+        if placeholders:
+            msg += f"（跳过 {len(placeholders)} 个 1×1 占位图标）"
+        if failed:
+            msg += f"（{len(failed)} 个提取失败）"
         if log:
             log(msg)
         _iconsjob["stage"] = msg
@@ -2327,13 +4040,13 @@ def _cls_icons_build(log=None) -> None:
 
 
 def c_cls_icons() -> dict:
-    """掉落物图鉴：图标库就绪返回清单；没建好（或来源变了）自动后台构建。"""
+    """掉落物图鉴：只读转换阶段生成的图标库，不在浏览时临时提取。"""
     if not _cls_icons_ready():
-        if not _iconsjob["running"]:
-            threading.Thread(target=_cls_icons_build, daemon=True).start()
         return {"ready": False, "running": _iconsjob["running"],
+                "building": _iconsjob["running"],
                 "done": _iconsjob["done"], "total": _iconsjob["total"],
-                "stage": _iconsjob["stage"] or "等待构建"}
+                "stage": (_iconsjob["stage"] if _iconsjob["running"]
+                          else "未构建，请先点「转换怀旧服素材」")}
     d = json.loads((CLS_ICONS / "index.json").read_text(encoding="utf-8"))
     cn = _cls_itemnames()                    # 怀旧服中文名优先（index 里是英文名）
     icons = [{"id": iid,
@@ -3334,20 +5047,43 @@ def _mob_anchor(w: int, h: int, ox: int, oy: int,
 _ANIM_MEMO: OrderedDict = OrderedDict()
 
 
-def _mob_anim_frames(ws: Path, kind_id: str) -> dict:
+def _mob_anim_frames(ws: Path, kind_id: str, cls: bool = False) -> dict:
     """一种怪的全部动画帧，按动作分组：{action: [(path, w, h, ox, oy), ...]}。
 
     每帧 PNG 都按自己的包围盒裁出，ox/oy 是该帧锚点（脚底基准）；
     stand/move/attack1/hit1/die1/jump/fly 等动作都在 manifest 里。没图返回 {}。
     结果 LRU memo（YOLO 批量合成每个窗口每种怪都来查一遍，rglob+CSV 解析
     一张图要重复上百次，2026-11-17 实测是导出最大热点之一）。"""
-    key = (str(ws), str(kind_id))
+    key = (str(ws), str(kind_id), bool(cls))
     with _MEMO_LOCK:
         hit = _ANIM_MEMO.get(key)
         if hit is not None:
             _ANIM_MEMO.move_to_end(key)
             return hit
     raw = kind_id.lstrip("0") or "0"
+    if cls:
+        try:
+            d = c_cls_asset_detail("mob", "all", raw)
+        except CliError:
+            return {}
+        anims: dict[str, list] = {}
+        for fr in d.get("frames") or []:
+            img_key = str(fr.get("img_key") or fr.get("key") or "")
+            try:
+                p = _cls_frame_disk_hit(img_key) or c_cls_frame_png(img_key)
+            except CliError:
+                continue
+            if not p:
+                continue
+            anims.setdefault(str(fr.get("anim") or "stand"), []).append(
+                (Path(p), int(fr.get("w") or 0), int(fr.get("h") or 0),
+                 int(fr.get("ox") or 0), int(fr.get("oy") or 0)))
+        anims = _strip_noise_anims(anims)
+        with _MEMO_LOCK:
+            _ANIM_MEMO[key] = anims
+            while len(_ANIM_MEMO) > 512:
+                _ANIM_MEMO.popitem(last=False)
+        return anims
     mobnx = _nx_dir() / "Mob.nx"
     if mobnx.exists():
         meta = {m["id"]: m for m in mob_meta(mobnx)}
@@ -4695,6 +6431,16 @@ def _skill_seq_layer(name: str) -> dict:
             "confidence": conf, "layer_reason": why}
 
 
+def _skill_seq_attack_kind(name: str) -> str:
+    """攻击命中帧判定：hit 是攻击命中，mob 仅作附带目标层参考。"""
+    parts = str(name or "").replace("\\", "/").lower().split("/")
+    if any(_SKILL_HIT_RE.match(part) for part in parts):
+        return "hit"
+    if any(_SKILL_MOB_RE.match(part) for part in parts):
+        return "mob"
+    return ""
+
+
 def c_skill_jobs() -> dict:
     """技能职业卷列表：{jobs:[{id,skills}]}（按 mtime 缓存）。"""
     sk = _skill_nx()
@@ -4921,6 +6667,7 @@ _DMG_CN = {
     "NoCri3": "暴击样式 3", "NoBattleH": "战斗力数字", "NoNaval0": "海战数字（带逗号）",
     "EffNumber": "特效数字", "AquaPointNumber": "水点数",
 }
+_cls_dmg_memo: dict = {"key": None, "sets": []}
 
 
 class _Nx:
@@ -5019,6 +6766,16 @@ def _dmg_ready() -> bool:
 
 
 def _dmg_state() -> dict:
+    if _cn_mode() is None and _cls_w_dir() is not None:
+        # 怀旧服模式：伤害数字直接来自已缓存的 Effect/BasicEff，不再要求
+        # 国服 Effect_000.wz / .cache\dmg。
+        try:
+            st = json.loads(CLS_ASSET_STATE.read_text(encoding="utf-8"))
+            n = int(((st.get("summary") or {}).get("effect") or {}).get("count") or 0)
+        except (OSError, ValueError):
+            n = 0
+        return {"dir": str(CLS_ASSETS), "ready": n > 0, "count": n,
+                "mode": "cls"}
     eff = _dmg_effect_dir()
     n = 0
     if eff is not None and _dmg_ready():
@@ -5026,7 +6783,53 @@ def _dmg_state() -> dict:
             n = len(json.loads(DMG_SETS.read_text(encoding="utf-8")))
         except (OSError, ValueError):
             n = 0
-    return {"dir": str(eff) if eff else None, "ready": _dmg_ready(), "count": n}
+    return {"dir": str(eff) if eff else None, "ready": _dmg_ready(),
+            "count": n, "mode": "cn"}
+
+
+def _cls_dmg_sets() -> list[dict]:
+    """怀旧服 BasicEff 数字集：从逐帧 PNG 缓存直接组装 ("0".."9", Miss…)。"""
+    catalog = _cls_asset_catalog()
+    stamp = str(catalog.get("stamp") or "")
+    if _cls_dmg_memo.get("key") == stamp:
+        return _cls_dmg_memo.get("sets") or []
+    groups = ((catalog.get("assets") or {}).get("effect") or {})
+    items = groups.get("BasicEff") or {}
+    specials = {"miss", "guard", "resist", "counter", "shot", "critical"}
+    sets: list[dict] = []
+    for ident, ent in items.items():
+        name = str(ent.get("name") or ident)
+        if not (name.startswith("No") or name in ("EffNumber", "AquaPointNumber")):
+            continue
+        try:
+            d = c_cls_asset_detail("effect", "BasicEff", str(ident))
+        except CliError:
+            continue
+        frames: dict[str, dict] = {}
+        for seq in (d.get("manifest") or {}).get("seqs") or []:
+            seq_name = str(seq.get("name") or "")
+            for fr in seq.get("frames") or []:
+                if seq_name in ("effect", "default"):
+                    k = str(int(fr.get("frame") or 0))
+                elif seq_name.lower() in specials:
+                    k = seq_name
+                else:
+                    continue
+                if k not in frames:
+                    frames[k] = {
+                        "k": k, "w": int(fr.get("w") or 0),
+                        "h": int(fr.get("h") or 0),
+                        "ox": int(fr.get("ox") or 0),
+                        "oy": int(fr.get("oy") or 0),
+                        "url": fr.get("url") or "",
+                    }
+        if not all(d in frames for d in "0123456789"):
+            continue
+        sets.append({"id": str(ident), "cn": _DMG_CN.get(str(ident), name),
+                     "frames": [frames[k] for k in sorted(
+                         frames, key=lambda s: (not s.isdigit(), s))]})
+    _cls_dmg_memo.update(key=stamp, sets=sets)
+    return sets
 
 
 def _dmg_build(log=None, stage=None) -> None:
@@ -5110,17 +6913,45 @@ def _dmg_build(log=None, stage=None) -> None:
         drop_dir(src)
 
 
-def c_dmg_sets() -> dict:
+def c_dmg_sets(cls: bool = False) -> dict:
     """伤害数字集列表（WebUI 数字面板数据源）。"""
+    if cls or (_cn_mode() is None and _cls_w_dir() is not None):
+        sets = _cls_dmg_sets()
+        if not sets:
+            raise CliError("怀旧服 Effect/BasicEff 里没有数字集 —— 先点「转换怀旧服素材」", 1)
+        return {"items": sets, "mode": "cls"}
     if not _dmg_ready():
         eff = _dmg_effect_dir()
         raise CliError("伤害数字库未建" + ("（点「⬇ 转换缺失数据」会自动建）"
                                         if eff else "（需要国服官方数据源）"), 1)
-    return {"items": json.loads(DMG_SETS.read_text(encoding="utf-8"))}
+    return {"items": json.loads(DMG_SETS.read_text(encoding="utf-8")),
+            "mode": "cn"}
 
 
-def c_dmg_export_to(set_id: str) -> dict:
+def c_dmg_export_to(set_id: str, cls: bool = False) -> dict:
     """把一套伤害数字的全部 PNG + sets 说明导出到 .exports/dmg/。"""
+    if cls or (_cn_mode() is None and _cls_w_dir() is not None):
+        hit = next((s for s in _cls_dmg_sets() if s["id"] == set_id), None)
+        if hit is None:
+            raise CliError(f"没有这套数字：{set_id}", 1)
+        outdir = EXPORTS / "dmg" / "cls" / set_id
+        if outdir.exists():
+            drop_dir(outdir)
+        outdir.mkdir(parents=True, exist_ok=True)
+        count = 0
+        for fr in hit.get("frames") or []:
+            qs = urllib.parse.parse_qs(
+                urllib.parse.urlparse(str(fr.get("url") or "")).query)
+            key = (qs.get("k") or [""])[0]
+            src = _cls_frame_disk_hit(key)
+            if src is None:
+                continue
+            safe = re.sub(r"[^0-9A-Za-z_\u4e00-\u9fff]+", "_", str(fr["k"]))
+            (outdir / (safe + ".png")).write_bytes(src.read_bytes())
+            count += 1
+        (outdir / "manifest.json").write_text(
+            json.dumps(hit, ensure_ascii=False, indent=1), encoding="utf-8")
+        return {"dir": str(outdir), "count": count}
     if not _dmg_ready():
         raise CliError("伤害数字库未建", 1)
     sets = json.loads(DMG_SETS.read_text(encoding="utf-8"))
@@ -5148,7 +6979,7 @@ _FRAME_PIX_CAP = 40                          # 最多缓存 40 种怪的解码�
 # Decode lazily with a small LRU so export startup stays cheap.
 _SKILL_HIT_PIX: OrderedDict = OrderedDict()
 _SKILL_HIT_PIX_CAP = 32
-_SKILL_HIT_POOL_CACHE: dict | None = None
+_SKILL_HIT_POOL_CACHE: dict[str, dict] = {}
 
 
 def _skill_hit_int(value) -> int:
@@ -5156,6 +6987,64 @@ def _skill_hit_int(value) -> int:
         return max(0, int(value or 0))
     except (TypeError, ValueError):
         return 0
+
+
+_SKILL_JOB_LEVEL_RANGES = {
+    "000": (1, 10),
+    "100": (10, 30), "200": (10, 30), "300": (10, 30), "400": (10, 30), "500": (10, 30),
+    "110": (30, 70), "120": (30, 70), "130": (30, 70),
+    "210": (30, 70), "220": (30, 70), "230": (30, 70),
+    "310": (30, 70), "320": (30, 70), "410": (30, 70), "420": (30, 70),
+    "510": (30, 70), "520": (30, 70),
+    "111": (70, 120), "121": (70, 120), "131": (70, 120),
+    "211": (70, 120), "221": (70, 120), "231": (70, 120),
+    "311": (70, 120), "321": (70, 120), "411": (70, 120), "421": (70, 120),
+    "511": (70, 120), "521": (70, 120),
+    "112": (120, 200), "122": (120, 200), "132": (120, 200),
+    "212": (120, 200), "222": (120, 200), "232": (120, 200),
+    "312": (120, 200), "322": (120, 200), "412": (120, 200), "422": (120, 200),
+    "512": (120, 200), "522": (120, 200),
+    "1100": (10, 30), "1200": (10, 30), "1300": (10, 30), "1400": (10, 30), "1500": (10, 30),
+    "1110": (30, 70), "1210": (30, 70), "1310": (30, 70), "1410": (30, 70), "1510": (30, 70),
+    "1111": (70, 120), "1211": (70, 120), "1311": (70, 120), "1411": (70, 120), "1511": (70, 120),
+}
+
+
+def _skill_job_level_range(job: str) -> tuple[int, int] | None:
+    return _SKILL_JOB_LEVEL_RANGES.get(str(job or ""))
+
+
+def _skill_hit_pool_for_range(pool: list[dict], lo: int, hi: int) -> list[dict]:
+    """按职业适配等级筛命中特效；无重合时退回等级距离最近的一档。"""
+    if not pool or lo <= 0 or hi <= 0:
+        return pool
+    ranged = [row for row in pool if row.get("job_lv_min") and row.get("job_lv_max")]
+    if not ranged:
+        return pool
+    exact = [row for row in ranged
+             if int(row["job_lv_min"]) <= hi and int(row["job_lv_max"]) >= lo]
+    if exact:
+        return exact
+
+    def _dist(row: dict) -> int:
+        a, b = int(row["job_lv_min"]), int(row["job_lv_max"])
+        return max(0, a - hi, lo - b)
+
+    best = min(_dist(row) for row in ranged)
+    return [row for row in ranged if _dist(row) == best]
+
+
+def _map_mob_level_range(mj: dict) -> tuple[int, int] | None:
+    st = _mob_stat_table()
+    levels = []
+    for life in mj.get("life") or []:
+        if life.get("type") != "m":
+            continue
+        kind = str(life.get("id") or "").lstrip("0")
+        lv = (st.get(kind) or [0])[0]
+        if lv > 0:
+            levels.append(lv)
+    return (min(levels), max(levels)) if levels else None
 
 
 def _skill_hit_level_info(man: dict) -> tuple[int, str]:
@@ -5198,7 +7087,7 @@ def _skill_hit_weights(pool: list[dict]) -> None:
     for row in pool:
         source = str(row.get("level_source") or "skill_order")
         level = _skill_hit_int(row.get("level"))
-        if source in ("req_level", "max_level") and level > 0:
+        if source in ("req_level", "max_level", "job_range") and level > 0:
             row["weight"] = 1.0 / math.sqrt(level)
         else:
             key = (str(row.get("job") or ""), str(row.get("skill") or ""))
@@ -5208,16 +7097,86 @@ def _skill_hit_weights(pool: list[dict]) -> None:
             row["weight"] = max(row["weight"], classic)
 
 
-def _skill_hit_pool_load(force: bool = False) -> list[dict]:
+def _cls_skill_hit_pool_load(force: bool = False) -> list[dict]:
+    """直接读怀旧服技能素材里的 target 层，不依赖先把技能导出到磁盘。"""
+    catalog = _cls_asset_catalog()
+    stamp = str(catalog.get("stamp") or "")
+    sig = (stamp, CLS_FRAME_VER)
+    cached = _SKILL_HIT_POOL_CACHE.get("cls")
+    if not force and cached and cached.get("sig") == sig:
+        return cached["pool"]
+
+    pool: list[dict] = []
+    seen: set[tuple[str, str, str, str]] = set()
+    groups = ((catalog.get("assets") or {}).get("skill") or {})
+    for job, items in groups.items():
+        jr = _skill_job_level_range(str(job))
+        for sid, ent in items.items():
+            d = _cls_detail_cache_read("skill", str(job), str(sid), stamp)
+            if not d:
+                continue
+            skill_name = str(d.get("name") or ent.get("name") or "")
+            seqs = d.get("seqs") or []
+            has_hit = any(_skill_seq_attack_kind(str(q.get("name") or "")) == "hit"
+                          for q in seqs)
+            for qi, seq in enumerate(seqs):
+                sname = str(seq.get("name") or f"seq{qi}")
+                attack_kind = _skill_seq_attack_kind(sname)
+                if not attack_kind or (attack_kind == "mob" and not has_hit):
+                    continue
+                layer = seq.get("layer") or _skill_seq_layer(sname).get("layer")
+                if layer != "target":
+                    continue
+                for fi, fr in enumerate(seq.get("frames") or []):
+                    key = str(fr.get("key") or fr.get("img_key") or "")
+                    if not key:
+                        continue
+                    img = str(fr.get("file") or fr.get("rel") or f"{fi}.png")
+                    dedup = (str(job), str(sid), img, sname)
+                    if dedup in seen:
+                        continue
+                    p = _cls_frame_disk_hit(key)
+                    if p is None:
+                        im = _cls_frame_image(key)
+                        if im is None:
+                            continue
+                        p = _cls_frame_cache_file(key)
+                        p.parent.mkdir(parents=True, exist_ok=True)
+                        tmp = p.with_suffix(f".{os.getpid()}.tmp")
+                        im.save(tmp, format="PNG", compress_level=1)
+                        os.replace(tmp, p)
+                    w = max(1, int(fr.get("w") or 1))
+                    h = max(1, int(fr.get("h") or 1))
+                    ax, ay = fr.get("ax"), fr.get("ay")
+                    if not ax and not ay:
+                        ax, ay = w / 2, h / 2
+                    seen.add(dedup)
+                    pool.append({
+                        "path": str(p), "job": str(job), "skill": str(sid),
+                        "skill_name": skill_name, "seq": sname, "frame": fi,
+                        "attack_kind": attack_kind,
+                        "level": jr[0] if jr else 0,
+                        "level_source": "job_range" if jr else "skill_order",
+                        "job_lv_min": jr[0] if jr else 0,
+                        "job_lv_max": jr[1] if jr else 0,
+                        "w": w, "h": h, "ax": float(ax), "ay": float(ay),
+                    })
+    _skill_hit_weights(pool)
+    _SKILL_HIT_POOL_CACHE["cls"] = {"sig": sig, "pool": pool}
+    return pool
+
+
+def _skill_hit_pool_load(force: bool = False, cls: bool = False) -> list[dict]:
     """Collect target-layer frames and assign one low-level-biased weight per skill."""
-    global _SKILL_HIT_POOL_CACHE
+    if cls:
+        return _cls_skill_hit_pool_load(force=force)
     roots = [EXPORTS / "skill_hits", EXPORTS / "skills"]
     manifests: list[Path] = []
     for root in roots:
         if root.exists():
             manifests.extend(sorted(root.glob("*/*/manifest.json")))
     sig = tuple((str(p), p.stat().st_mtime_ns, p.stat().st_size) for p in manifests)
-    cached = _SKILL_HIT_POOL_CACHE
+    cached = _SKILL_HIT_POOL_CACHE.get("modern")
     if not force and cached and cached.get("sig") == sig:
         return cached["pool"]
     pool: list[dict] = []
@@ -5231,13 +7190,20 @@ def _skill_hit_pool_load(force: bool = False) -> list[dict]:
         sid = str(man.get("id") or mf.parent.name)
         skill_name = str(man.get("name") or "")
         level, level_source = _skill_hit_level_info(man)
-        for qi, seq in enumerate(man.get("seqs") or []):
+        jr = _skill_job_level_range(job)
+        seqs = man.get("seqs") or []
+        has_hit = any(_skill_seq_attack_kind(str(q.get("name") or "")) == "hit"
+                      for q in seqs)
+        for qi, seq in enumerate(seqs):
             layer = seq.get("layer")
             if not layer:
                 layer = _skill_seq_layer(str(seq.get("name") or ""))["layer"]
             if layer != "target":
                 continue
             sname = str(seq.get("name") or f"seq{qi}")
+            attack_kind = _skill_seq_attack_kind(sname)
+            if not attack_kind or (attack_kind == "mob" and not has_hit):
+                continue
             for fi, fr in enumerate(seq.get("frames") or []):
                 img = str(fr.get("img") or "")
                 key = (job, sid, img, sname)
@@ -5256,11 +7222,13 @@ def _skill_hit_pool_load(force: bool = False) -> list[dict]:
                 pool.append({"path": str(p), "job": job, "skill": sid,
                              "skill_name": skill_name,
                              "seq": sname, "frame": fi,
+                             "attack_kind": attack_kind,
                              "level": level, "level_source": level_source,
+                             "job_lv_min": jr[0] if jr else 0,
+                             "job_lv_max": jr[1] if jr else 0,
                              "w": w, "h": h, "ax": ax, "ay": ay})
     _skill_hit_weights(pool)
-    with _MEMO_LOCK:
-        _SKILL_HIT_POOL_CACHE = {"sig": sig, "pool": pool}
+    _SKILL_HIT_POOL_CACHE["modern"] = {"sig": sig, "pool": pool}
     return pool
 
 def _skill_hit_pix(path: str):
@@ -5286,13 +7254,28 @@ def _overlay_skill_hits(im, places: list[dict], seed: str, pool: list[dict]) -> 
     rng = random.Random(seed)
     resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS",
                        getattr(Image, "LANCZOS", 3))
-    by_skill: dict[tuple[str, str], list[dict]] = {}
-    for row in pool:
-        by_skill.setdefault((str(row.get("job") or ""), str(row.get("skill") or "")), []).append(row)
-    skill_keys = list(by_skill)
-    skill_weights = [max(1e-9, float(by_skill[key][0].get("weight") or 1.0))
-                     for key in skill_keys]
+    def _index(rows: list[dict]):
+        by_skill: dict[tuple[str, str], list[dict]] = {}
+        for row in rows:
+            by_skill.setdefault(
+                (str(row.get("job") or ""), str(row.get("skill") or "")), []).append(row)
+        keys = list(by_skill)
+        weights = [max(1e-9, float(by_skill[key][0].get("weight") or 1.0))
+                   for key in keys]
+        return by_skill, keys, weights
+
+    default_index = _index(pool)
+    by_level: dict[int, tuple] = {}
     for place in places:
+        lv = _skill_hit_int(place.get("level"))
+        if lv > 0:
+            if lv not in by_level:
+                by_level[lv] = _index(_skill_hit_pool_for_range(pool, lv, lv))
+            by_skill, skill_keys, skill_weights = by_level[lv]
+        else:
+            by_skill, skill_keys, skill_weights = default_index
+        if not skill_keys:
+            continue
         chosen = rng.choices(skill_keys, weights=skill_weights, k=1)[0]
         pick = rng.choice(by_skill[chosen])
         try:
@@ -5308,19 +7291,20 @@ def _overlay_skill_hits(im, places: list[dict], seed: str, pool: list[dict]) -> 
         im.alpha_composite(fx, (round(cx - pick["ax"] * scale),
                                 round(cy - pick["ay"] * scale)))
         place.update(skill=pick.get("skill") or "",
+                     skill_job=pick.get("job") or "",
                      skill_name=pick.get("skill_name") or "",
                      skill_level=pick.get("level") or 0,
                      skill_level_source=pick.get("level_source") or "")
 
 
-def _mob_frame_pix(ws: Path, kind: str) -> tuple:
+def _mob_frame_pix(ws: Path, kind: str, cls: bool = False) -> tuple:
     """一种怪的全部动画帧解码成 PIL（正向 + 左右镜像），LRU 缓存。
 
     YOLO 批量合成里这层原来每窗口、每种怪都要重新 rglob + 解码几十张 PNG，
     是导出最大的单一热点（2026-11-17 并行化前置优化）。帧是只读共享的，
     alpha_composite 并发读同一张图安全。"""
     from PIL import Image
-    key = (str(ws), str(kind))
+    key = (str(ws), str(kind), bool(cls))
     with _MEMO_LOCK:
         hit = _FRAME_PIX.get(key)
         if hit is not None:
@@ -5328,7 +7312,7 @@ def _mob_frame_pix(ws: Path, kind: str) -> tuple:
             return hit
     ka: dict = {}
     kf: dict = {}
-    for act, frs in _mob_anim_frames(ws, kind).items():
+    for act, frs in _mob_anim_frames(ws, kind, cls=cls).items():
         for pick, w, h, ox, oy in frs:
             img = Image.open(pick).convert("RGBA")
             ka.setdefault(act, []).append((img, ox, oy))
@@ -5343,7 +7327,8 @@ def _mob_frame_pix(ws: Path, kind: str) -> tuple:
 
 def _composite_mobs(ws: Path, outdir: Path | None, mj: dict, base_png, seed: str,
                     density: int = 1, no_bg: bool = False,
-                    skill_hits: bool = False, hit_pool: list[dict] | None = None):
+                    skill_hits: bool = False, hit_pool: list[dict] | None = None,
+                    cls: bool = False):
     """把这张图的怪随机贴到地面上，产出 preview_mobs.png（脚底落在 foothold 地面）。
 
     base_png 可以是路径，也可以直接是 PIL Image（YOLO 训练集批量合成用：
@@ -5359,13 +7344,21 @@ def _composite_mobs(ws: Path, outdir: Path | None, mj: dict, base_png, seed: str
     没有就按图宽 ±8% 兜底；y 由 foothold 段线性插值得出（同一段里取离出生地面最近
     的，保证贴地不悬空），落点悬空时退回出生点附近。动作状态也随机：按 ACT_WEIGHTS
     加权抽动作（站/走/飞多、攻击次之、受击/死亡/跳跃少），动作内随机抽帧，所有怪
-    50% 随机镜像朝向，随机结果按 seed 稳定（同 seed 同布局）。
+    50% 随机镜像朝向，随机结果按 seed 稳定（同 seed 同布局）。每个刷怪点的怪物
+    种类固定为该 life 节点的 id，不跨种类随机，避免底层的怪跑到上层平台。
     """
     from PIL import Image
     life = [l for l in mj.get("life", []) if l.get("type") == "m"]
     if life:
-        mobnx = _nx_dir() / "Mob.nx"
-        meta = {m["id"]: m for m in mob_meta(mobnx)} if mobnx.exists() else {}
+        if cls:
+            try:
+                meta = {str(m.get("id") or "").lstrip("0"): m
+                        for m in c_cls_assets("mob", "").get("items") or []}
+            except Exception:                  # noqa: BLE001
+                meta = {}
+        else:
+            mobnx = _nx_dir() / "Mob.nx"
+            meta = {m["id"]: m for m in mob_meta(mobnx)} if mobnx.exists() else {}
         life = [l for l in life
                 if meta.get(str(l.get("id", "")).lstrip("0"), {})
                 .get("tier", "normal") != "big"]
@@ -5379,7 +7372,7 @@ def _composite_mobs(ws: Path, outdir: Path | None, mj: dict, base_png, seed: str
     frames = {}          # kind -> {action: [(img, ox, oy), ...]}（已解码，LRU 缓存）
     frames_flip = {}
     for k in sorted({str(l.get("id", "")).lstrip("0") for l in life}):
-        ka, kf = _mob_frame_pix(ws, k)
+        ka, kf = _mob_frame_pix(ws, k, cls=cls)
         if ka:
             frames[k] = ka
             frames_flip[k] = kf
@@ -5389,9 +7382,16 @@ def _composite_mobs(ws: Path, outdir: Path | None, mj: dict, base_png, seed: str
           else Image.open(base_png).convert("RGBA"))
     rng = random.Random(f"{seed}:d{density}")
     hit_pool = hit_pool if skill_hits else None
+    if hit_pool:
+        lv_range = _map_mob_level_range(mj)
+        if lv_range:
+            hit_pool = _skill_hit_pool_for_range(hit_pool, lv_range[0], lv_range[1])
     hitrng = random.Random(f"{seed}:hitrng") if hit_pool else None
     hit_places: list[dict] = []
-    keys = list(frames)
+    mob_levels: dict[str, int] = {}
+    if hit_pool:
+        st = _mob_stat_table()
+        mob_levels = {k: _skill_hit_int((st.get(k) or [0])[0]) for k in frames}
     fhs = [(float(f["x1"]), float(f["y1"]), float(f["x2"]), float(f["y2"]))
            for f in mj.get("foothold", [])]
     places = []                          # 摆放记录（每只怪的像素框）
@@ -5410,6 +7410,9 @@ def _composite_mobs(ws: Path, outdir: Path | None, mj: dict, base_png, seed: str
         return best_y
 
     for l in life:
+        kind = str(l.get("id", "")).lstrip("0")
+        if kind not in frames:
+            continue
         bx = float(l.get("x", 0))
         # 客户端同款落地：life 的 y 只是参考点，真正站的是 cy（所站 foothold 的 y）
         base_y = float(l.get("cy", l.get("y", 0))) if l.get("fh") else float(l.get("y", 0))
@@ -5423,7 +7426,6 @@ def _composite_mobs(ws: Path, outdir: Path | None, mj: dict, base_png, seed: str
         for _ in range(max(1, density)):
             # 所有怪都可能随机镜像朝向
             flip = rng.random() < 0.5
-            kind = rng.choice(keys)
             anim = frames_flip[kind] if flip else frames[kind]
             # 随机动作状态：按 ACT_WEIGHTS 加权抽（站/走/飞多，攻击次之，
             # 受击/死亡/跳跃少），再在动作里随机抽一帧
@@ -5454,7 +7456,8 @@ def _composite_mobs(ws: Path, outdir: Path | None, mj: dict, base_png, seed: str
             im.alpha_composite(img, (round(px), round(py)))
             place = {"kind": kind, "state": act, "hit": bool(want_hit),
                      "x": round(px), "y": round(py),
-                     "w": img.width, "h": img.height}
+                     "w": img.width, "h": img.height,
+                     "level": mob_levels.get(kind, 0)}
             places.append(place)
             if want_hit:
                 hit_places.append(place)
@@ -6524,7 +8527,7 @@ def _cls_map_export(mid: str, preview: bool, mobs: bool, density: int,
         return d
     return _map_export_inner(ws, mid, preview, mobs, density, view, visited,
                              seed=seed, outdir=outdir, mj=mj, no_bg=no_bg,
-                             drops=drops, players=players)
+                             drops=drops, players=players, cls=True)
 
 
 # ── 全库出图（map-all）──────────────────────────────────────────────────────
@@ -6953,7 +8956,8 @@ def _map_export_inner(ws: Path, mid: str, preview: bool, mobs: bool, density: in
                       no_bg: bool = False,
                       drops: bool = False,
                       players: bool = False,
-                      modern_bg: bool = False) -> dict:
+                      modern_bg: bool = False,
+                      cls: bool = False) -> dict:
     root = CACHE if preview else EXPORTS
     if outdir is None:
         outdir = (root / "map" / mid) if preview else (EXPORTS / "maps" / mid)
@@ -6970,10 +8974,16 @@ def _map_export_inner(ws: Path, mid: str, preview: bool, mobs: bool, density: in
     png = outdir / ("preview_nobg.png" if no_bg else "preview.png")
     size = _render_preview(outdir, png, no_bg=no_bg, modern_bg=modern_bg)
     if preview and no_bg:
-        # 前端底图恒用无背景版（背景由视差层现画）；「点开放大查看」整图
-        # 仍是烤好背景的版本 → 两个版本都渲染（都有缓存，只有首次慢）
-        _render_preview(outdir, outdir / "preview.png", no_bg=False,
-                        modern_bg=modern_bg)
+        # 前端底图只用无背景版（背景由视差层现画），先让页面拿到它。
+        # 带背景整图只在放大查看等场景用，后台补渲染即可，不该阻塞首次点击。
+        full_png = outdir / "preview.png"
+        def _warm_full_preview() -> None:
+            try:
+                _render_preview(outdir, full_png, no_bg=False,
+                                modern_bg=modern_bg)
+            except Exception:
+                pass
+        threading.Thread(target=_warm_full_preview, daemon=True).start()
     life = [l for l in mj.get("life", []) if l.get("type") == "m"]
     kinds = sorted({str(l.get("id", "")).lstrip("0") for l in life})
     mobnx = _nx_dir() / "Mob.nx"
@@ -7073,7 +9083,7 @@ def _map_export_inner(ws: Path, mid: str, preview: bool, mobs: bool, density: in
             mob_nobg = True
         mob_png, places = _composite_mobs(ws, outdir, mj, mob_base, use_seed,
                                           density=max(1, min(10, int(density or 1))),
-                                          no_bg=mob_nobg)
+                                          no_bg=mob_nobg, cls=cls)
         if mob_png is not None:
             result["preview_path"] = str(mob_png)
             result["preview_url"] = _res_url(mob_png)
@@ -7887,7 +9897,9 @@ def c_map_info(mid: str, _visited: set | None = None) -> dict:
 
 
 def c_clear_cache() -> dict:
-    if _job["running"] or _clsjob["running"]:
+    if (_job["running"] or _clsjob["running"] or _wzjsjob["running"]
+            or _assetsjob["running"] or _assetxjob["running"]
+            or _iconsjob["running"] or _framejob["running"]):
         raise CliError("转换/建库正在进行中，等它完成再清除", 1)
     # 彻底清理：先把各子目录秒级改名挪进 trash，再**同步**把 trash 删干净——
     # 不能只挪不删，否则几十 GB 残在 trash 里占着盘（之前就是这么残留的）。
@@ -7898,6 +9910,7 @@ def c_clear_cache() -> dict:
     _sweep_trash_now()              # 真正删数据（几十 GB 要几分钟），删完才返回
     CACHE.mkdir(exist_ok=True)
     _lists.clear()
+    _cls_asset_memo.update(key=None, catalog=None)
     # 顺手清掉记住的工作区：数据都清了，下次启动不该还默认进旧目录
     global _ws
     _ws = None
@@ -8024,8 +10037,14 @@ def _yolo_log(msg: str) -> None:
         _yjob["log"] = (_yjob["log"] + [msg])[-200:]
 
 
-def _yolo_tiers() -> dict:
+def _yolo_tiers(cls: bool = False) -> dict:
     """mob id → tier（normal/boss/big）：普通怪和 BOSS 在训练集里分两类。"""
+    if cls:
+        try:
+            return {str(m.get("id") or "").lstrip("0"): m.get("tier", "normal")
+                    for m in c_cls_assets("mob", "").get("items") or []}
+        except Exception:                      # noqa: BLE001
+            return {}
     mobnx = _nx_dir() / "Mob.nx"
     if not mobnx.exists():
         return {}
@@ -8564,7 +10583,7 @@ def _yolo_windows_query(mid: str, size: str = "", cls: bool = False) -> dict:
 _yview_cache: dict = {}
 
 
-def _yolo_composite(mid: str, cls: bool, seed: str):
+def _yolo_composite(mid: str, cls: bool, seed: str, skill_hits: bool = False):
     """整图合成（底图 + 怪物 + 掉落 + 0~5 随机玩家，布局由 seed 决定）→ PIL Image。
 
     精调页右侧「实时画面」用：一次渲染整张合成图，前端本地裁剪窗口 —— 拖窗口时
@@ -8572,7 +10591,7 @@ def _yolo_composite(mid: str, cls: bool, seed: str):
     才重新合成。
     """
     from PIL import Image
-    key = (str(mid), bool(cls), str(seed))
+    key = (str(mid), bool(cls), str(seed), bool(skill_hits))
     ent = _yview_cache.get("cur")
     if ent and ent[0] == key:
         return ent[1]
@@ -8586,17 +10605,54 @@ def _yolo_composite(mid: str, cls: bool, seed: str):
     tex = R.TexStore([str(outdir / "img")])
     im = base.copy()
     lay = f"{mid}:view:{seed}"
-    got, _ = _composite_mobs(_need_ws(), None, mj, im, lay, 1)
+    hit_pool = _skill_hit_pool_load(cls=bool(cls)) if skill_hits else []
+    got, places = _composite_mobs(_need_ws(), None, mj, im, lay, 1, cls=bool(cls),
+                                  skill_hits=bool(hit_pool), hit_pool=hit_pool)
     im = got if got is not None else im
     got, _ = _composite_drops(None, mj, im, lay)
     im = got if got is not None else im
     got, _ = _composite_players(None, mj, im, lay, pets=True,
                                 player_range=(0, 10))
     im = got if got is not None else im
-    val = (im, backs, tex, float(ov["minx"]), float(ov["miny"]))
+    val = (im, backs, tex, float(ov["minx"]), float(ov["miny"]),
+           list(places or []))
     _yview_cache.clear()
     _yview_cache["cur"] = (key, val)
     return val
+
+
+def _yolo_composite_info(mid: str, cls: bool, seed: str, skill_hits: bool,
+                         left: int | None = None, top: int | None = None,
+                         width: int | None = None, height: int | None = None) -> dict:
+    """当前预览窗口实际叠加的命中技能（按职业 + 技能聚合）。"""
+    val = _yolo_composite(str(mid), bool(cls), str(seed), bool(skill_hits))
+    places = val[5] if len(val) > 5 else []
+    clipped = None if None in (left, top, width, height) else (
+        int(left), int(top), int(width), int(height))
+    counts: dict[tuple[str, str], dict] = {}
+    for p in places:
+        if not p.get("hit") or not p.get("skill"):
+            continue
+        if clipped:
+            l, t, w, h = clipped
+            px, py = int(p.get("x") or 0), int(p.get("y") or 0)
+            pw, ph = int(p.get("w") or 0), int(p.get("h") or 0)
+            if px >= l + w or px + pw <= l or py >= t + h or py + ph <= t:
+                continue
+        job = str(p.get("skill_job") or "")
+        sid = str(p.get("skill") or "")
+        key = (job, sid)
+        row = counts.setdefault(key, {
+            "job": job, "id": sid,
+            "name": str(p.get("skill_name") or sid),
+            "count": 0,
+        })
+        row["count"] += 1
+    hits = sorted(counts.values(), key=lambda r: (-int(r.get("count") or 0),
+                                                   str(r.get("job") or ""),
+                                                   str(r.get("id") or "")))
+    return {"id": str(mid), "count": sum(int(r["count"]) for r in hits),
+            "skills": len(hits), "hits": hits}
 
 
 def _yolo_pet_preview(mid: str, seed: str, out: Path,
@@ -8678,25 +10734,26 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
         msg = f"pets: {len(ppet)} pool ready (1-3 per player, 0-10 players)" if ppet \
             else "pets: pool unavailable, players will not have pets"
         _yolo_log(msg)
-    hit_pool = _skill_hit_pool_load() if flags.get("skill_hit") else []
+    hit_pool = _skill_hit_pool_load(cls=(mode == "cls")) if flags.get("skill_hit") else []
     if flags.get("skill_hit"):
         if hit_pool:
             hit_sources = Counter(str(p.get("level_source") or "skill_order") for p in hit_pool)
             hit_skills = len({(p.get("job"), p.get("skill")) for p in hit_pool})
-            known = hit_sources["req_level"] + hit_sources["max_level"]
+            known = (hit_sources["req_level"] + hit_sources["max_level"]
+                     + hit_sources["job_range"])
             _yolo_log(
                 f"skill-hit pool enabled: {hit_skills} skills / {len(hit_pool)} frames; "
                 "sample by skill, lower-level first"
             )
             if known:
-                _yolo_log(f"skill-hit level metadata: {known} frames use req/max level")
+                _yolo_log(f"skill-hit level metadata: {known} frames use req/max/job level")
             if hit_sources["skill_order"]:
                 _yolo_log(
                     f"skill-hit level fallback: {hit_sources['skill_order']} frames use "
                     "job/skill-id order (client visual data has no level)"
                 )
         else:
-            _yolo_log("skill-hit pool empty: export hit layers from the skill page first")
+            _yolo_log("skill-hit pool empty: no target-layer effect frames are available")
 
     ann = None
     try:
@@ -8712,12 +10769,20 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
                 _yolo_log(f"⚠ 防休眠未生效：{pwr['error']}（导出不受影响，别让系统自己睡了）")
         ws = _need_ws()
         R = _render_mod()
-        tiers = _yolo_tiers()
+        classic_mode = (mode == "cls")
+        tiers = _yolo_tiers(classic_mode)
         # 标注名字表（用户 2026-11-17：标注要带怪物名/掉落物名）：
         # 怪 id → 名（Mob.nx 缓存，秒读）；物品 id(zfill8) → 名（vendor/itemnames.json）
-        mobnx = _nx_dir() / "Mob.nx"
         mobname: dict = {}
-        if mobnx.exists():
+        if classic_mode:
+            try:
+                mobname = {str(m.get("id") or "").lstrip("0"): (m.get("name") or "")
+                           for m in c_cls_assets("mob", "").get("items") or []}
+            except Exception:                  # noqa: BLE001
+                mobname = {}
+        else:
+            mobnx = _nx_dir() / "Mob.nx"
+        if not classic_mode and mobnx.exists():
             try:
                 mobname = {m["id"]: (m.get("name") or "") for m in mob_meta(mobnx)}
             except Exception:                      # noqa: BLE001
@@ -8825,6 +10890,7 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
                     im = base.copy()
                     try:
                         got, mobs = _composite_mobs(ws, None, mj, im, lay, 1,
+                                                cls=classic_mode,
                                                 skill_hits=bool(hit_pool),
                                                 hit_pool=hit_pool)
                         im = got if got is not None else im
@@ -8901,6 +10967,7 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
                         wboxes: list = []
                         try:
                             got, mobs = _composite_mobs(ws, None, mj, wim, wlay, 1,
+                                                cls=classic_mode,
                                                 skill_hits=bool(hit_pool),
                                                 hit_pool=hit_pool)
                             wim = got if got is not None else wim
@@ -9346,7 +11413,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                   "/api/map/pathdata/all",
                   "/api/export/clear-cache",
                   "/api/yolo/export", "/api/yolo/export-val", "/api/yolo/stop",
-                  "/api/ppool/add"}
+                  "/api/ppool/add", "/api/cls/asset/export",
+                  "/api/cls/assets/export", "/api/cls/character/random",
+                  "/api/cls/character/compose", "/api/cls/character/export"}
 
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
@@ -9393,7 +11462,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self._api(c_skill_export, (qs.get("job") or [""])[0],
                       (qs.get("skill") or [""])[0])
         elif path == "/api/dmg/sets":
-            self._api(c_dmg_sets)
+            qs = urllib.parse.parse_qs(u.query)
+            self._api(c_dmg_sets, (qs.get("cls") or ["0"])[0] in ("1", "true", "yes"))
         elif path == "/api/char/parts":
             qs = urllib.parse.parse_qs(u.query)
             self._api(c_char_parts, (qs.get("cat") or ["hair"])[0])
@@ -9428,6 +11498,34 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 self._send_json(404, {"detail": "no icon"})
         elif path == "/api/cls/tables":
             self._api(c_cls_tables)
+        elif path == "/api/cls/assets":
+            qs = urllib.parse.parse_qs(u.query)
+            self._api(c_cls_assets, (qs.get("cat") or ["mob"])[0],
+                      (qs.get("group") or [""])[0], (qs.get("q") or [""])[0])
+        elif path == "/api/cls/asset":
+            qs = urllib.parse.parse_qs(u.query)
+            self._api(c_cls_asset_detail, (qs.get("cat") or ["mob"])[0],
+                      (qs.get("group") or [""])[0], (qs.get("id") or [""])[0])
+        elif path == "/api/cls/frame":
+            qs = urllib.parse.parse_qs(u.query)
+            try:
+                self._send_file(c_cls_frame_png((qs.get("k") or [""])[0]),
+                                "image/png")
+            except CliError as e:
+                self._send_json(404, {"detail": str(e)})
+            except Exception:                  # noqa: BLE001
+                self._send_json(404, {"detail": "no frame"})
+        elif path == "/api/cls/character/frame":
+            qs = urllib.parse.parse_qs(u.query)
+            try:
+                self._send_file(
+                    c_cls_character_frame((qs.get("d") or [""])[0],
+                                          int((qs.get("i") or ["0"])[0])),
+                    "image/png")
+            except CliError as e:
+                self._send_json(404, {"detail": str(e)})
+            except Exception:                  # noqa: BLE001
+                self._send_json(404, {"detail": "no character frame"})
         elif path == "/api/yolo/status":
             self._api(c_yolo_status)
         elif path == "/api/yolo/windows":
@@ -9436,6 +11534,24 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                       (qs.get("id") or [""])[0],
                       (qs.get("size") or [""])[0],
                       (qs.get("cls") or [""])[0] in ("1", "true", "yes"))
+        elif path == "/api/yolo/composite-info":
+            qs = urllib.parse.parse_qs(u.query)
+            mid = (qs.get("id") or [""])[0].strip()
+            if not re.fullmatch(r"\d{1,9}", mid):
+                self._send_json(400, {"detail": "地图 id 应该是数字"})
+                return
+            rect = [(qs.get(k) or [""])[0] for k in ("l", "t", "w", "h")]
+            coords = []
+            if all(rect):
+                try:
+                    coords = [max(0, int(float(x))) for x in rect]
+                except (TypeError, ValueError):
+                    coords = []
+            self._api(_yolo_composite_info, mid,
+                      (qs.get("cls") or ["0"])[0] in ("1", "true", "yes"),
+                      (qs.get("seed") or [""])[0],
+                      (qs.get("hit") or ["0"])[0] in ("1", "true", "yes"),
+                      *(coords if len(coords) == 4 else [None, None, None, None]))
         elif path == "/api/yolo/composite":
             # 精调页「实时画面」：整图合成（mobs+drops+0~5 玩家，seed 定布局）。
             # 带 l/t/w/h 时返回该窗口的裁剪画面（含背景视差层），seed 按窗口带
@@ -9448,7 +11564,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             try:
                 val = _yolo_composite(mid.strip(),
                                       (qs.get("cls") or ["0"])[0] in ("1", "true", "yes"),
-                                      (qs.get("seed") or [""])[0])
+                                      (qs.get("seed") or [""])[0],
+                                      (qs.get("hit") or ["0"])[0] in ("1", "true", "yes"))
                 im, backs, tex = val[0], val[1], val[2]
                 minx, miny = val[3], val[4]
                 rect = [(qs.get(k) or [""])[0] for k in ("l", "t", "w", "h")]
@@ -9509,6 +11626,21 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                       bool(b.get("icons_only")), bool(b.get("no_icons")),
                       bool(b.get("stand_only")), bool(b.get("first_frame")),
                       bool(b.get("flat")), not bool(b.get("unnamed")))
+        elif path == "/api/cls/asset/export":
+            self._api(c_cls_asset_export, str(b.get("cat") or ""),
+                      str(b.get("group") or ""), str(b.get("id") or ""),
+                      str(b.get("layer") or ""))
+        elif path == "/api/cls/assets/export":
+            self._api(c_cls_assets_export_all_start,
+                      str(b.get("cat") or ""), str(b.get("group") or ""))
+        elif path == "/api/cls/character/random":
+            self._api(c_cls_character_random, str(b.get("action") or ""))
+        elif path == "/api/cls/character/compose":
+            self._api(c_cls_character_compose, b.get("spec") or {},
+                      str(b.get("action") or ""))
+        elif path == "/api/cls/character/export":
+            self._api(c_cls_character_export, b.get("spec") or {},
+                      str(b.get("action") or ""))
         elif path == "/api/mob/export":
             self._api(c_mob_export, str(b.get("raw") or ""), bool(b.get("preview")))
         elif path == "/api/mob/features":
@@ -9526,7 +11658,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         elif path == "/api/dmg/sets":
             self._api(c_dmg_sets)
         elif path == "/api/dmg/export":
-            self._api(c_dmg_export_to, str(b.get("set") or ""))
+            self._api(c_dmg_export_to, str(b.get("set") or ""),
+                      bool(b.get("cls")))
         elif path == "/api/ppool/add":
             self._api(c_ppool_add, b)
         elif path == "/api/char/export":
@@ -9571,7 +11704,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         elif path in ("/api/state", "/api/job", "/api/mobs", "/api/maps",
                       "/api/char/parts", "/api/char/players",
                       "/api/skill/jobs", "/api/skill/list",
-                      "/api/skill/frames", "/api/dmg/sets") \
+                      "/api/skill/frames", "/api/dmg/sets",
+                      "/api/cls/assets", "/api/cls/asset", "/api/cls/frame") \
                 or path.startswith("/api/mob/icon/") \
                 or (path.startswith("/api/mob/") and path.endswith("/maps")):
             self._send_json(405, {"detail": f"Method Not Allowed: {path} 是 GET 接口"})
@@ -9584,16 +11718,24 @@ def _web_convert(names: list[str], force: bool, mode: str = "both") -> dict:
     mode = (mode or "both").lower()
     if mode not in ("cn", "cls", "both"):
         raise CliError(f"未知转换模式：{mode}", 1)
-    _need_tools()
+    if mode != "cls":
+        _need_tools()
 
     want_cn = mode in ("cn", "both")
     want_cls = mode in ("cls", "both")
 
     cls_todo = False
     wzjs_todo = False
+    assets_todo = False
+    icons_todo = False
+    frames_todo = False
     if want_cls and _cls_w_dir() is not None:
         cls_todo = not _cls_ready() and not _clsjob["running"]
         wzjs_todo = not _wzjs_ready() and not _wzjsjob["running"]
+        assets_todo = not _cls_assets_ready() and not _assetsjob["running"]
+        icons_todo = not _cls_icons_ready() and not _iconsjob["running"]
+        frames_todo = (assets_todo or not _cls_frame_cache_ready()) \
+            and not _framejob["running"]
 
     cn_todo: list[str] | None = None
     legacy_todo: list[Path] = []
@@ -9629,9 +11771,15 @@ def _web_convert(names: list[str], force: bool, mode: str = "both") -> dict:
         # 让 work() 走国服分支但不执行任何国服步骤，只跑怀旧服缓存。
         cn_todo = []
 
-    if not (cn_todo or legacy_todo or cls_todo or wzjs_todo or dmg_todo
-            or pool_todo or mapall_todo or mapinfo_todo):
-        done = {"cn": "国服数据已转换完成", "cls": "怀旧服缓存已就绪",
+    if not (cn_todo or legacy_todo or cls_todo or wzjs_todo or assets_todo
+            or icons_todo or frames_todo or dmg_todo or pool_todo
+            or mapall_todo or mapinfo_todo):
+        busy_cls = ((_clsjob["running"] or _wzjsjob["running"]
+                     or _assetsjob["running"] or _iconsjob["running"]
+                     or _framejob["running"])
+                    and mode in ("cls", "both"))
+        done = {"cn": "国服数据已转换完成",
+                "cls": "怀旧服素材正在转换中" if busy_cls else "怀旧服素材已就绪",
                 "both": "所有数据已转换完成"}[mode]
         return {"started": False, "message": done}
 
@@ -9639,6 +11787,12 @@ def _web_convert(names: list[str], force: bool, mode: str = "both") -> dict:
     if cls_todo:
         total += 1
     if wzjs_todo:
+        total += 1
+    if assets_todo:
+        total += 1
+    if icons_todo:
+        total += 1
+    if frames_todo:
         total += 1
     if dmg_todo:
         total += 1
@@ -9674,6 +11828,26 @@ def _web_convert(names: list[str], force: bool, mode: str = "both") -> dict:
                     if _wzjsjob["error"]:
                         _job["log"].append(f"怀旧服大图库出错：{_wzjsjob['error']}")
                     _job["done"] += 1
+                if assets_todo:
+                    _job["log"].append(
+                        "接着转换怀旧服素材目录（人物 / 怪物 / 宠物 / 技能 / 特效）…")
+                    _cls_assets_build(log=lambda t: _job["log"].append(t))
+                    if _assetsjob["error"]:
+                        _job["log"].append(f"怀旧服素材目录出错：{_assetsjob['error']}")
+                    _job["done"] += 1
+                if icons_todo:
+                    _job["log"].append("接着提取怀旧服掉落物图标（图鉴与地图掉落合成用）…")
+                    _cls_icons_build(log=lambda t: _job["log"].append(t))
+                    if _iconsjob["error"]:
+                        _job["log"].append(f"掉落图标提取出错：{_iconsjob['error']}")
+                    _job["done"] += 1
+                if frames_todo:
+                    _job["log"].append(
+                        "接着缓存怀旧服全部素材帧（人物 / 怪物 / 宠物 / 技能 / 特效）…")
+                    _cls_frame_cache_build(log=lambda t: _job["log"].append(t))
+                    if _framejob["error"]:
+                        _job["log"].append(f"素材帧缓存出错：{_framejob['error']}")
+                    _job["done"] += 1
                 if dmg_todo:
                     _job["log"].append("接着提取伤害数字库（Effect/BasicEff）…")
                     _dmg_build(lambda t: _job["log"].append(t),
@@ -9706,6 +11880,26 @@ def _web_convert(names: list[str], force: bool, mode: str = "both") -> dict:
                     _wzjs_build(log=lambda t: _job["log"].append(t))
                     if _wzjsjob["error"]:
                         _job["log"].append(f"怀旧服大图库出错：{_wzjsjob['error']}")
+                    _job["done"] += 1
+                if assets_todo:
+                    _job["log"].append(
+                        "接着转换怀旧服素材目录（人物 / 怪物 / 宠物 / 技能 / 特效）…")
+                    _cls_assets_build(log=lambda t: _job["log"].append(t))
+                    if _assetsjob["error"]:
+                        _job["log"].append(f"怀旧服素材目录出错：{_assetsjob['error']}")
+                    _job["done"] += 1
+                if icons_todo:
+                    _job["log"].append("接着提取怀旧服掉落物图标（图鉴与地图掉落合成用）…")
+                    _cls_icons_build(log=lambda t: _job["log"].append(t))
+                    if _iconsjob["error"]:
+                        _job["log"].append(f"掉落图标提取出错：{_iconsjob['error']}")
+                    _job["done"] += 1
+                if frames_todo:
+                    _job["log"].append(
+                        "接着缓存怀旧服全部素材帧（人物 / 怪物 / 宠物 / 技能 / 特效）…")
+                    _cls_frame_cache_build(log=lambda t: _job["log"].append(t))
+                    if _framejob["error"]:
+                        _job["log"].append(f"素材帧缓存出错：{_framejob['error']}")
                     _job["done"] += 1
             if pool_todo:
                 _job["log"].append(
@@ -9760,6 +11954,29 @@ def c_progress() -> dict:
         "clsmap": {"running": _wzjsjob["running"], "done": _wzjsjob.get("done", 0),
                    "total": _wzjsjob.get("total", 0), "stage": _wzjsjob.get("stage", ""),
                    "error": _wzjsjob["error"], "ready": _wzjs_ready()},
+        "assets": {"running": _assetsjob["running"], "done": _assetsjob.get("done", 0),
+                   "total": _assetsjob.get("total", 0),
+                   "stage": _assetsjob.get("stage", ""),
+                   "error": _assetsjob.get("error", ""),
+                   "ready": _cls_assets_ready()},
+        "icons": {"running": _iconsjob["running"],
+                  "done": _iconsjob.get("done", 0),
+                  "total": _iconsjob.get("total", 0),
+                  "stage": _iconsjob.get("stage", ""),
+                  "error": _iconsjob.get("error", ""),
+                  "ready": _cls_icons_ready()},
+        "frames": {"running": _framejob["running"],
+                   "done": _framejob.get("done", 0),
+                   "total": _framejob.get("total", 0),
+                   "stage": _framejob.get("stage", ""),
+                   "error": _framejob.get("error", ""),
+                   "ready": _cls_frame_cache_ready()},
+        "assetx": {"running": _assetxjob["running"],
+                   "done": _assetxjob.get("done", 0),
+                   "total": _assetxjob.get("total", 0),
+                   "stage": _assetxjob.get("stage", ""),
+                   "error": _assetxjob.get("error", ""),
+                   "result": _assetxjob.get("result")},
         "feat": {"running": _featjob["running"], "done": _featjob["done"],
                  "total": _featjob["total"], "stage": _featjob["stage"],
                  "error": _featjob["error"], "result": _featjob["result"]},
@@ -10124,6 +12341,78 @@ def cmd_clear_cache(a) -> int:
     return 0
 
 
+def cmd_cls_build(a) -> int:
+    _cls_assets_build(log=None if a.json else print)
+    if _assetsjob.get("error"):
+        raise CliError(str(_assetsjob["error"]), 1)
+    _cls_icons_build(log=None if a.json else print)
+    if _iconsjob.get("error"):
+        raise CliError(str(_iconsjob["error"]), 1)
+    _cls_frame_cache_build(log=None if a.json else print)
+    if _framejob.get("error"):
+        raise CliError(str(_framejob["error"]), 1)
+    _out(_cls_assets_state(), a.json)
+    return 0
+
+
+def cmd_cls_assets(a) -> int:
+    d = _cls_assets_state()
+    if a.json:
+        _out(d, True)
+        return 0
+    print(f"怀旧服素材目录: {'就绪' if d['ready'] else '未就绪'} · "
+          f"{d['count']} 个素材 / {d['frames']} 帧")
+    for cat, label in (("character", "人物"), ("mob", "怪物"),
+                       ("pet", "宠物"), ("skill", "技能"),
+                       ("effect", "特效")):
+        x = d["categories"].get(cat) or {}
+        print(f"  {label:4s} {x.get('count', 0):5d} 个 · {x.get('frames', 0):7d} 帧")
+    return 0
+
+
+def cmd_cls_list(a) -> int:
+    d = c_cls_assets(a.cat, a.group or "", a.q or "")
+    if a.json:
+        _out(d, True)
+        return 0
+    items = d.get("items") or []
+    for row in items[:200]:
+        print(f"{row.get('group', '-'):10s} {row.get('id', ''):12s} "
+              f"{row.get('name', '')}  ({row.get('frames', 0)} 帧)")
+    print(f"# 共 {d.get('count', 0)} 个", file=sys.stderr)
+    return 0
+
+
+def cmd_cls_export(a) -> int:
+    cat = _cls_cat(a.cat)
+    if a.all:
+        catalog = _cls_asset_catalog()
+        groups = ((catalog.get("assets") or {}).get(cat) or {})
+        if a.group:
+            groups = {a.group: groups.get(a.group) or {}}
+        files = 0
+        assets = 0
+        for gname, items in groups.items():
+            for ident in items:
+                r = _cls_export_one(cat, gname, ident, layer=a.layer or "", bulk=True)
+                files += int(r.get("count") or 0)
+                assets += 1
+        d = {"category": cat, "assets": assets, "count": files, "dir": str(EXPORTS)}
+        if a.json:
+            _out(d, True)
+        else:
+            print(f"已导出怀旧服 {cat}：{assets} 个素材 / {files} 帧 → {EXPORTS}")
+        return 0
+    if not a.id:
+        raise CliError("缺少素材 id（或用 --all 导出该类别全部）", 2)
+    d = c_cls_asset_export(cat, a.group or "", a.id, a.layer or "")
+    if a.json:
+        _out(d, True)
+    else:
+        print(f"已导出 {d['count']} 帧 → {d['dir']}")
+    return 0
+
+
 # ---------------------------------------------------------------- 参数与入口
 
 def _j(p: argparse.ArgumentParser):
@@ -10262,6 +12551,26 @@ def build_parser() -> argparse.ArgumentParser:
                               "每只怪每个动作每帧一条（正向+镜像各一条），metadata 里 action/frame/flip 区分。")
     _j(p); p.set_defaults(fn=cmd_mob_features)
 
+    p = sub.add_parser("cls-build", help="构建怀旧服人物/怪物/宠物/技能/特效素材目录")
+    _j(p); p.set_defaults(fn=cmd_cls_build)
+
+    p = sub.add_parser("cls-assets", help="查看怀旧服素材目录状态与各类数量")
+    _j(p); p.set_defaults(fn=cmd_cls_assets)
+
+    p = sub.add_parser("cls-list", help="列出怀旧服某类素材（character/mob/pet/skill/effect）")
+    p.add_argument("cat", help="素材类别")
+    p.add_argument("--group", default="", help="人物部位或技能职业卷等分组")
+    p.add_argument("--q", default="", help="按 id / 中文名过滤")
+    _j(p); p.set_defaults(fn=cmd_cls_list)
+
+    p = sub.add_parser("cls-export", help="导出怀旧服素材逐帧 PNG + manifest")
+    p.add_argument("cat", help="素材类别")
+    p.add_argument("id", nargs="?", default="", help="素材 id（--all 时可省略）")
+    p.add_argument("--group", default="", help="人物部位或技能职业卷等分组")
+    p.add_argument("--layer", default="", help="技能只导出某图层（如 target）")
+    p.add_argument("--all", action="store_true", help="导出该类别（或指定 group）全部素材")
+    _j(p); p.set_defaults(fn=cmd_cls_export)
+
     p = sub.add_parser("map-export", help="导出一张地图（map.json + 贴图 + 渲染预览图）",
                        epilog="输出: .exports/maps/<id>/（--preview 时进 .cache/map/<id>/）。\n"
                               "map.json: life(刷怪表)/foothold(地面)/ladderRope(绳梯)/portal。\n"
@@ -10369,4 +12678,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    multiprocessing.freeze_support()
     sys.exit(main())

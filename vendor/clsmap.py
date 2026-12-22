@@ -102,6 +102,12 @@ class BundleTex:
             return None
         return im.crop((x, y, x2, y2))
 
+    def clear_cache(self) -> None:
+        """释放整包对象与已解码大图；批量预热切换 bundle 时控制峰值内存。"""
+        self._objs.clear()
+        self._imgs.clear()
+        self._bytes = 0
+
 
 class ClsMapSource:
     """json_573635e1 bundle 的 WZJS 页集合（1750 地图 + 218 分类页）。

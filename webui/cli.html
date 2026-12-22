@@ -135,8 +135,24 @@
      右侧 .detail 卡片装导出内容（用户 2026-11-16） */
   .yl-right { min-width: 0; display: flex; flex-direction: column; gap: 10px; }
   .yl-man { border-top: 1px dashed rgba(128,128,128,.3); padding-top: 10px; }
-  .yl-edit { display: flex; gap: 14px; margin-top: 8px; align-items: flex-start; }
-  .yl-mapwrap { position: relative; flex: 1; min-width: 0; max-width: 100%; align-self: flex-start; }
+  .yl-tabrow { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .yl-tabs { display: flex; gap: 4px; margin-top: 10px; padding: 3px;
+             width: fit-content; border: 1px solid var(--line); border-radius: 9px;
+             background: #0b0f14; }
+  .yl-tab { border: 1px solid transparent; background: transparent; color: var(--mut);
+            padding: 7px 15px; border-radius: 6px; cursor: pointer; font: inherit; }
+  .yl-tab:hover { color: var(--fg); background: #161b22; }
+  .yl-tab.on { color: #07110f; background: var(--acc); font-weight: 600; }
+  .yl-hitinfo { flex: 1; min-width: 300px; height: 38px; margin-top: 10px;
+                padding: 0 12px; display: flex; align-items: center;
+                overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+                border: 1px solid var(--line); border-radius: 9px;
+                background: #0b0f14; color: var(--fg); font-size: 12.5px; }
+  .yl-hitinfo[hidden] { display: none !important; }
+  .yl-pane { margin-top: 10px; }
+  .yl-pane[hidden] { display: none !important; }
+  .yl-edit { display: block; }
+  .yl-mapwrap { position: relative; min-width: 0; max-width: 100%; align-self: flex-start; }
   .yl-mapwrap img { display: block; max-width: 100%; image-rendering: pixelated;
                     border-radius: 8px; cursor: crosshair; }
   /* 站位红点：每个导出窗口一个点，踩在人物站位上；点红点选中 → 右侧实时预览。
@@ -145,12 +161,15 @@
                   margin: -10.5px 0 0 -10.5px; border-radius: 50%; background: #ff3030;
                   box-shadow: 0 0 0 2px rgba(255,255,255,.9); cursor: pointer; }
   #yl-winboxes .dot.on { box-shadow: 0 0 0 2px #ffd840; }
-  .yl-vr { position: absolute; border: 1px dashed rgba(255,82,82,.65);
-           box-sizing: border-box; pointer-events: none; z-index: 1; }
-  .yl-side { width: 400px; flex: none; display: flex; flex-direction: column; gap: 6px; }
+  .yl-preview-pane { display: flex; flex-direction: column; gap: 8px; }
+  .yl-preview-stage { width: 100%; height: clamp(380px, calc(100vh - 300px), 720px);
+                      min-height: 0; display: flex; align-items: center; justify-content: center;
+                      overflow: hidden; border: 1px solid rgba(128,128,128,.45);
+                      border-radius: 10px; background: #0b0f14; }
+  .yl-preview-stage .muted { padding: 20px; text-align: center; }
   .yl-view { border: 1px solid rgba(128,128,128,.45); border-radius: 8px;
-             overflow: hidden; background: #10141c; align-self: flex-start;
-             image-rendering: pixelated; }
+             overflow: hidden; background-color: #10141c; background-repeat: no-repeat;
+             flex: none; image-rendering: pixelated; }
   .rc-btn { font-size: 12px; padding: 2px 9px; }
   .cols { display: grid; grid-template-columns: 300px 1fr; gap: 10px;
           flex: 1; min-height: 0; }
@@ -267,6 +286,9 @@
   .seg button:hover { background: #1c2128; color: var(--fg); border-color: transparent; }
   .seg button.on { background: #0e3b35; border-color: var(--acc); color: var(--acc); }
   .seg button.on:hover { color: var(--acc); }
+  .seg button:disabled { opacity: .36; cursor: not-allowed; }
+  .seg button:disabled:hover { background: transparent; color: var(--mut); border-color: transparent; }
+  [hidden] { display: none !important; }
   .cols[hidden] { display: none; }
   /* 面板：撑满卡片剩余高度，内部再分区（顶栏 + 主体） */
   .pane { flex: 1; min-height: 0; display: flex; flex-direction: column;
@@ -464,16 +486,6 @@
            background: #0b0f14; border: 1px solid var(--line);
            box-shadow: 0 0 0 1px #0006 inset; }
   .gvbox.exp-hint { outline: 2px solid #3ba7ff; outline-offset: -2px; }
-  .loadmask { position: absolute; inset: 0; z-index: 60; background: #000d;
-              display: flex; align-items: center; justify-content: center;
-              pointer-events: none; }
-  .loadmask[hidden] { display: none; }
-  .loadbox { width: min(420px, 82%); text-align: center; color: #e7f3ff; }
-  .loadbar { height: 8px; background: #1c2530; border-radius: 999px;
-             overflow: hidden; border: 1px solid #38546c; }
-  .loadbar i { display: block; height: 100%; width: 0%;
-               background: linear-gradient(90deg, #3ba7ff, #3ee0c8); }
-  .loadtxt { margin-top: 7px; font-size: 12px; color: #a9d5ff; }
   .gameview { position: absolute; left: 0; top: 0; width: 1366px; height: 768px;
               overflow: hidden; background: #0b0f14;
               cursor: grab; touch-action: none; }
@@ -643,9 +655,28 @@
             color: #0a0a0a; opacity: .85; pointer-events: none; }
   .mm-hud[data-n="off"] .mmd.npc,
   .mm-hud[data-p="off"] .mmd.portal { display: none; }
+  #boot-loading { position: fixed; inset: 0; z-index: 9999; display: flex;
+    align-items: center; justify-content: center; background: radial-gradient(circle at 50% 42%, #182431, #0d1117 55%);
+    transition: opacity .22s ease, visibility .22s ease; }
+  body.boot-done #boot-loading { opacity: 0; visibility: hidden; pointer-events: none; }
+  .boot-card { display: flex; flex-direction: column; align-items: center; gap: 8px;
+    min-width: 260px; padding: 24px 30px; border: 1px solid var(--line);
+    border-radius: 14px; background: rgba(22,27,34,.94); box-shadow: 0 18px 60px #0009; }
+  .boot-card b { font-size: 17px; color: var(--fg); }
+  .boot-card span { color: var(--mut); font-size: 12.5px; }
+  .boot-spinner { width: 34px; height: 34px; border-radius: 50%;
+    border: 3px solid #2d333b; border-top-color: var(--acc); animation: bootspin .75s linear infinite; }
+  @keyframes bootspin { to { transform: rotate(360deg); } }
 </style>
 </head>
 <body>
+<div id="boot-loading" role="status" aria-live="polite">
+  <div class="boot-card">
+    <div class="boot-spinner"></div>
+    <b>正在载入 WzToolkit</b>
+    <span id="boot-loading-text">正在连接本地服务…</span>
+  </div>
+</div>
 <div class="wrap">
   <div class="banner" id="err"></div>
 
@@ -857,6 +888,12 @@
           <button class="sk-flt flt on" data-f="all">全部</button>
           <button class="sk-flt flt" data-f="cls" title="只看怀旧服实装过的技能（名单来自怀旧服客户端本地数据；特效素材用现代库同 id 画面）">怀旧服</button>
         </div>
+        <div class="filters" style="margin:0" title="按特效挂在哪一方筛选">
+          <button class="sk-scope flt on" data-v="all">全部特效</button>
+          <button class="sk-scope flt" data-v="target" title="只看 hit / affected / mob 这些打在怪身上的帧">打怪特效</button>
+          <button class="sk-scope flt" data-v="ally" title="只看 effect / summon 这些挂在施法者、召唤物或盟友身上的帧">盟友特效</button>
+          <button class="sk-scope flt" data-v="both" title="打怪特效和盟友特效一起看">两者</button>
+        </div>
         <input type="text" id="sk-q" placeholder="搜索技能 id 或名字 …" />
         <span class="muted" id="sk-count"></span>
         <span style="flex:1"></span>
@@ -917,7 +954,7 @@
         <span class="muted" id="bt-info"></span>
       </div>
       <div class="btstage" id="bt-stage"><span class="muted" style="position:absolute;left:50%;top:50%;transform:translate(-50%,-50%)">抽卡中 …</span></div>
-      <div class="muted" id="bt-note" style="margin-top:6px">人物 / 技能 / 怪物 / 伤害样式全部随机——点「🎲 换一批」重新抽；「特效：仅命中层」只把 hit/affected/mob 叠到怪身上；「特效：关闭」保留怪物受击动作和伤害数字，方便单独看怪物受击状态。需要 Mob.nx / Character.nx / Skill.nx / 伤害数字库都已就绪。</div>
+        <div class="muted" id="bt-note" style="margin-top:6px">人物 / 技能 / 怪物 / 伤害样式全部随机——点「🎲 换一批」重新抽；「特效：仅命中层」只把 hit/affected/mob 叠到怪身上；「特效：关闭」保留怪物受击动作和伤害数字，方便单独看怪物受击状态。怀旧服模式直接读取已缓存的人物、怪物、技能和数字素材；现代库模式需要 Mob.nx / Character.nx / Skill.nx / 伤害数字库。</div>
     </div>
 
     <!-- YOLO 训练集：左栏复用地图页搜索 UI（无卡片、和地图页同构），右侧 .detail 卡片只放导出相关 -->
@@ -957,7 +994,7 @@
             <label><input type="checkbox" id="yl-cfg-boss" checked> BOSS</label>
             <label><input type="checkbox" id="yl-cfg-drop" checked> 掉落</label>
             <label><input type="checkbox" id="yl-cfg-player" checked> 玩家</label>
-            <label title="先从技能页导出命中层；45% 的怪会切换到受击动作并叠加命中的法效。技能按等级加权，低阶技能出现得更频繁；标注框仍只框怪物本体。"><input type="checkbox" id="yl-cfg-skillhit"> 怪物命中特效（低阶技能优先）</label>
+            <label title="只取攻击技能的 hit 命中层（及同一技能附带的 mob 目标层），不包含 affected 增益/状态层；按怪物等级匹配对应职业阶段，让怪物在攻击特效遮挡时仍可被检测。标注框仍只框怪物本体。"><input type="checkbox" id="yl-cfg-skillhit"> 怪物命中特效（按等级匹配）</label>
             <label title="边导出边打包：每张图落盘后立刻追加进 .exports/yolo/&lt;轮次&gt;.zip（JPEG 已压缩，只归档不再压）。导出结束 ZIP 直接可用；中途停止/崩溃，已入包的部分仍可正常解压"><input type="checkbox" id="yl-cfg-zip" checked> 边导出边打包 ZIP</label>
             <label title="导出期间调用 Windows 电源管理 API 持续重置空闲计时器，防止系统自动睡眠/休眠把整轮导出冻住；导出完成或点停止后自动恢复默认策略。只挡『空闲自动睡眠』：手动点睡眠、合上笔记本盖子、电池耗尽仍会睡。屏幕照常可以按电源策略关闭"><input type="checkbox" id="yl-cfg-awake" checked> 导出时阻止系统休眠</label>
             <div class="muted" style="font-size:11.5px;margin-top:8px;border-top:1px solid var(--line);padding-top:7px">
@@ -969,7 +1006,6 @@
         <div class="list" id="yl-mlist"></div>
       </div>
       <div class="detail yl-right">
-            <div class="muted" id="yl-cfgsum" style="margin-bottom:6px"></div>
             <div class="progbox" id="yl-prog" hidden>
               <div class="prog-head"><b id="yl-stage">准备中…</b><span class="muted" id="yl-awake" style="margin-right:auto;font-size:11.5px" title="导出期间已接管系统空闲计时器，系统不会自动睡眠/休眠；导出结束自动恢复"></span><span class="muted" id="yl-pct"></span></div>
               <div class="prog-bar"><i id="yl-fill"></i></div>
@@ -978,25 +1014,41 @@
             <div class="muted" id="yl-msg"></div>
             <div class="yl-man" id="yl-man" hidden>
               <div class="row">
-                <b>相机窗口（点红点选中，每格导一张）</b>
-                <button class="mini" id="yl-resamp" title="沿地面每 120px 一个站位点自动均布一版（看得见的地面/绳子 → 相机公式 → VR 钳制），作为微调起点">🎲 自动采样</button>
-                <button class="mini" id="yl-reroll" title="换一批随机布局：怪物/掉落/玩家位置全部重抽（实时画面和导出画面同款合成规则）">🎲 换一批</button>
-                <button class="mini" id="yl-addwin" title="以当前选中窗口的位置为底，在旁边加一个新窗口（或没选中时加在地图中央）">＋ 加窗口</button>
-                <button class="mini" id="yl-delwin" title="删掉选中的那个窗口">🗑 删选中</button>
+                <b id="yl-man-title">相机窗口（点红点选中，每格导一张）</b>
                 <span class="muted" id="yl-wins"></span>
               </div>
-              <div class="yl-edit">
-                <div class="yl-mapwrap" id="yl-mapwrap">
-                  <img id="yl-mapimg" alt="整图（窗口框叠在这张图上拖）">
-                  <div id="yl-winboxes"></div>
+              <div class="yl-tabrow">
+                <div class="yl-tabs" id="yl-tabs" role="tablist" aria-label="相机窗口工作区">
+                  <button class="yl-tab on" id="yl-tab-map" data-tab="map" role="tab" aria-selected="true">整图与窗口</button>
+                  <button class="yl-tab" id="yl-tab-preview" data-tab="preview" role="tab" aria-selected="false">导出预览</button>
                 </div>
-                <div class="yl-side">
-                  <div class="yl-view" id="yl-view"></div>
-                  <div class="muted" id="yl-wininfo"></div>
-                  <div class="muted" style="font-size:11.5px">
-                    点红点选中 → 右边实时显示这个窗口的导出画面；按住红点拖 = 挪窗口，或 <b>方向键 1px / Shift+方向键 10px</b> 微调；点空白处把选中窗口移过去（没选中就新开一个）；红虚线=相机合法范围（VR）。
+                <div class="yl-hitinfo" id="yl-hitinfo" hidden></div>
+              </div>
+              <div class="yl-pane" id="yl-pane-map">
+                <div class="row" style="margin-bottom:8px">
+                  <button class="mini" id="yl-resamp" title="沿地面每 120px 一个站位点自动均布一版（看得见的地面/绳子 → 相机公式 → VR 钳制），作为微调起点">🎲 自动采样</button>
+                  <button class="mini" id="yl-addwin" title="以当前选中窗口的位置为底，在旁边加一个新窗口（或没选中时加在地图中央）">＋ 加窗口</button>
+                  <button class="mini" id="yl-delwin" title="删掉选中的那个窗口">🗑 删选中</button>
+                </div>
+                <div class="yl-edit">
+                  <div class="yl-mapwrap" id="yl-mapwrap">
+                    <img id="yl-mapimg" alt="整图（窗口框叠在这张图上拖）">
+                    <div id="yl-winboxes"></div>
+                  </div>
+                  <div class="muted" style="font-size:11.5px;margin-top:7px">
+                    点红点选中后，切到「导出预览」即可放大查看；按住红点拖 = 挪窗口，或 <b>方向键 1px / Shift+方向键 10px</b> 微调；点空白处把选中窗口移过去（没选中就新开一个）。
                   </div>
                 </div>
+              </div>
+              <div class="yl-pane yl-preview-pane" id="yl-pane-preview" hidden>
+                <div class="row">
+                  <button class="mini" id="yl-reroll" title="换一批：切换到另一个随机相机窗口，同时重抽怪物/掉落/玩家位置（实时画面和导出画面同款合成规则）">🎲 换一批</button>
+                </div>
+                <div class="yl-preview-stage" id="yl-preview-stage">
+                  <div class="yl-view" id="yl-view" hidden></div>
+                  <span class="muted" id="yl-view-empty">请在「整图与窗口」里点一个红点，这里会放大显示对应窗口的导出画面。</span>
+                </div>
+                <div class="muted" id="yl-wininfo"></div>
               </div>
             </div>
             <img id="yl-img" hidden alt=""
@@ -1050,8 +1102,17 @@ function api(path, opts) {
   });
 }
 function fail(e) { errBox.style.display = "block"; errBox.textContent = "⚠ " + (e?.stack || e?.message || String(e)); }
+function bootLoading(text) {
+  const el = $("#boot-loading-text");
+  if (el && text) el.textContent = text;
+}
+function bootDone() {
+  requestAnimationFrame(() => requestAnimationFrame(() =>
+    document.body.classList.add("boot-done")));
+}
 
-let WS = null, CN = false, MAPS = [], TIMER = null, CN_MISSING = [], CN_NEED_CLS = false, CN_NEED_WZJS = false, CN_NEED_DMG = false, CN_NEED_POOL = false;
+let WS = null, CN = false, MAPS = [], TIMER = null, CN_MISSING = [], CN_NEED_CLS = false, CN_NEED_WZJS = false, CN_NEED_DMG = false, CN_NEED_POOL = false, CN_NEED_ASSETS = false, CN_NEED_ICONS = false, CN_NEED_FRAMES = false;
+let HAS_CLS = false, CLS_ANY_READY = false, CN_READY = false;
 let MAP_LV = {};           // 现代库 地图id → [min,max] 推荐等级（列表行徽标）
 let CLS_MAP_LV = {};       // 怀旧服大图库等级表——必须与现代库分开存：
                            // 切「现代库」再切回来时 CLS_MAPS 有缓存不重拉，
@@ -1169,10 +1230,24 @@ function clsHintSync() {
   }
 }
 
+/* 数据源是否可选：没转换的数据源保持可见，但置灰不可点，避免切进空库。 */
+function syncDataModeButtons() {
+  const clsReady = HAS_CLS && CLS_ANY_READY;
+  $$("#datamode button").forEach((b) =>
+  {
+    const isCls = b.dataset.dm === "cls";
+    const ready = isCls ? clsReady : CN_READY;
+    b.disabled = !ready;
+    b.classList.toggle("on", isCls === CLSMODE);
+    b.title = ready ? "" : (isCls
+      ? "怀旧服素材尚未就绪，请先转换怀旧服素材"
+      : "现代库尚未转换，请先在数据源面板点「只转国服」");
+  });
+}
+
 /* 开关状态同步到 UI + 各 tab（切开关时当前 tab 立即重筛/重列） */
 function dataModeSync() {
-  $$("#datamode button").forEach((b) =>
-    b.classList.toggle("on", (b.dataset.dm === "cls") === CLSMODE));
+  syncDataModeButtons();
   // 切服后旧 mapRef 的 cls 会让「导出寻路数据」误用另一种数据源
   mapRef = null;
   // 「有怪/无怪」两种模式都支持：怀旧服的刷怪名单由 /api/cls/maps 的
@@ -1180,6 +1255,12 @@ function dataModeSync() {
   // 以前这里是 $("#filters-map").hidden = CLSMODE，但 .filters{display:flex}
   // 会盖掉 [hidden]，按钮照样显示却不生效 —— 用户点了没反应就是这个。
   MD.user = false; SK.user = false;     // 换模式：chip 的手动选择不跨模式保留
+  clearTimeout(MD.timer); clearTimeout(PET.timer);
+  clearTimeout(SK.timer); clearTimeout(CH.timer);
+  MD.all = null; MD.data = null; MD.sel = null;
+  PET.loaded = false; PET.rows = []; PET.view = []; PET.sel = null; PET.data = null;
+  SK.jobs = null; SK.items = []; SK.sel = null; SK.data = null;
+  CH.parts = {}; CH.data = null; CH.sel = null; CH.seq++;
   if (MODE === "yolo") {
     YL.scope = "mob"; YL.win = []; YL.pp = []; YL.sel = -1; YL.mapid = ""; YL.viewKey = null; YL.viewImg = null; YL.cls = CLSMODE;
     mapRef = null;
@@ -1190,15 +1271,27 @@ function dataModeSync() {
     if (!CLSMODE && $("#exp-dir")) $("#exp-dir").textContent = EXPDIR;
     loadLists();
   } else if (MODE === "yolo") loadLists();
-  else if (MODE === "mob") setMdFilt(CLSMODE ? "cls" : "all");
-  else if (MODE === "skill") setSkFilt(CLSMODE ? "cls" : "all");
+  else if (MODE === "mob") mdOpen(null);
+  else if (MODE === "pet") petOpen();
+  else if (MODE === "skill") skOpen();
+  else if (MODE === "char") chOpen();
+  const mf = $("#md-features"); if (mf) mf.style.display = CLSMODE ? "none" : "";
+  const skScan = $("#sk-scan"); if (skScan) skScan.style.display = CLSMODE ? "none" : "";
+  $$("#mobdex .md-flt").forEach((b) => {
+    if (["cls", "lv", "boss", "big"].includes(b.dataset.f))
+      b.style.display = CLSMODE ? "none" : "";
+  });
+  $$("#skdex .sk-flt[data-f=cls]").forEach((b) => { b.style.display = CLSMODE ? "none" : ""; });
+  $$(".cd-pool").forEach((el) => { el.style.display = CLSMODE ? "none" : ""; });
   $("#mode-hint").textContent = modeHint(MODE);
 }
 
 $("#datamode").onclick = (e) => {
   const b = e.target.closest("button[data-dm]");
-  if (!b) return;
+  if (!b || b.disabled) return;
   const v = b.dataset.dm === "cls";
+  if (v && !(HAS_CLS && CLS_ANY_READY)) return;
+  if (!v && !CN_READY) return;
   if (v === CLSMODE) return;
   CLSMODE = v;
   localStorage.setItem("wt_datamode", v ? "cls" : "mod");
@@ -1207,8 +1300,8 @@ $("#datamode").onclick = (e) => {
 
 function modeHint(m) {
   let t = MODE_HINT[m] || "";
-  if (CLSMODE && (m === "char" || m === "dmg"))
-    t += "（怀旧服贴图未提取：本页仍是现代库数据）";
+  if (CLSMODE && m === "char") t += "（怀旧服随机整套人物，自动配武器）";
+  if (CLSMODE && m === "dmg") t += "（伤害数字页仍使用独立国服库）";
   return t;
 }
 
@@ -1221,19 +1314,19 @@ function refreshLock() {
 let mapSel = null;
 let MAPFILT = "all";   // all | mob | empty
 /* 显示设置：持久化到 localStorage，换图/重开页面都保留（不再每次换图强制重置）。
-   默认值 = 用户 2026-11-15 定：只勾 显示怪物/显示绳索/显示梯子/传送门/NPC，
-   刷怪点/地面默认不勾；「显示背景」默认勾。 */
+   默认值按用户 2026-12-22 截图：玩家/NPC/传送门/背景及小地图标记默认勾，
+   刷怪点和地面、绳索/梯子默认不勾。 */
 const OPTS = Object.assign({
   dots: false,  // 显示刷怪点
   mobs: true,   // 显示怪物（页面 = 纯前端叠加层；导出图按此开关合成）
   drops: true,  // 显示掉落（页面叠加层；导出窗口同样按此开关合成）——用户 2026-11-16 定默认勾
   players: true, // 显示玩家（随机外观随机名 1~5 个，页面叠加层；导出窗口同样合成）
-  npcs: false,  // 叠加显示：NPC 位置（绿点，与客户端小地图 NPC 标记同源）
+  npcs: true,   // 叠加显示：NPC 位置（绿点，与客户端小地图 NPC 标记同源）
   portals: true, // 叠加显示：大地图传送门（动画标记，只画 pt=2 的可见传送口）
   fh: false,    // 显示地面
   nobg: false,  // 内部反向标记：false = 显示背景（默认勾）
-  rope: true,   // 显示绳索
-  lad: true,    // 显示梯子
+  rope: false,  // 显示绳索
+  lad: false,   // 显示梯子
   mmp: true,    // 小地图 HUD：传送门
   mmn: true,    // 小地图 HUD：NPC
   density: 1,   // 怪物密度倍数
@@ -1251,6 +1344,21 @@ if (!localStorage.getItem("wt_mapopts_drops_def")) {
 if (!localStorage.getItem("wt_mapopts_players_def")) {
   OPTS.players = true;
   localStorage.setItem("wt_mapopts_players_def", "1");
+  saveOpts();
+}
+/* 一次性迁移（2026-12-22）：按用户指定默认值同步当前浏览器里已保存的设置。
+   只迁移这一组显示项，不覆盖刷怪点/怪物/掉落等其它偏好。 */
+if (!localStorage.getItem("wt_mapopts_20261222_defaults")) {
+  OPTS.players = true;
+  OPTS.npcs = true;
+  OPTS.portals = true;
+  OPTS.fh = false;
+  OPTS.nobg = false;
+  OPTS.rope = false;
+  OPTS.lad = false;
+  OPTS.mmp = true;
+  OPTS.mmn = true;
+  localStorage.setItem("wt_mapopts_20261222_defaults", "1");
   saveOpts();
 }
 let mapRef = null;      // 当前地图 {id, preview}，滑杆改动时重新加载用
@@ -1792,28 +1900,35 @@ $("#ws-pick").onclick = (e) => { e.stopPropagation(); pickDir(); };
 $("#ws-cv").onclick = (e) => {
   e.stopPropagation();
   $("#ws-pop").hidden = false;   // 展开面板，进度条 / 日志看得见
-  // 缺 nx 也好、只缺怀旧服库也好，都交给后端一次补齐（空数组 = 缺什么补什么）
-  convert(CN_MISSING, "both");
+  // 怀旧服客户端只补怀旧服素材，不触碰国服 .nx。
+  convert(HAS_CLS ? [] : CN_MISSING, HAS_CLS ? "cls" : "both");
 };
 $("#ws-path").onclick = pickDir;
 let LIFE = new Set();  // 有怪（life 里有 mob）的地图 id
 
 async function boot() {
   try {
+    bootLoading("正在读取本地数据源和工作区状态…");
     const st = await api("/api/state");
     EXPDIR = st.exports || ".exports/";
     // 怀旧服模式下 #detail 被提示文案替换、里面没有 #exp-dir —— 别硬写
     // （同一类坑见 dataModeSync 注释：往 null 写 textContent 会让 boot 整个崩掉，
     //  scan() 不跑，页面永远锁在「数据还没准备好」）
     const ed = $("#exp-dir"); if (ed) ed.textContent = EXPDIR;
-    if (st.workspace) { $("#ws-path").value = st.workspace; await scan(); }
+    if (st.workspace) {
+      $("#ws-path").value = st.workspace;
+      bootLoading("正在加载素材目录和当前页面…");
+      await scan();
+    }
     if (!st.tools_ok) {
       errBox.style.display = "block";
       errBox.textContent = "⚠ bin\\ 里缺原生工具（nxmap / nxmob / nxscan / nxchar）—— 在项目目录跑一次 scripts\\build.bat，它会自动编译缺失的几个";
     }
     if (st.ui) watchUi(st.ui);
+    bootLoading("正在恢复页面…");
     await resumeMap();          // 自动刷新后把刚才的地图接回来，不用手动再点
   } catch (e) { fail(e); }
+  finally { bootDone(); }
 }
 
 /* 页面版号 = cli.html 的 mtime。改了前端（或重新打包）后，开着的旧标签页
@@ -1866,15 +1981,27 @@ async function scan() {
     });
     WS = d.workspace;
     CN = !!d.cn;
-    if (d.cn) {
+    if (d.cn || (d.cls && d.cls.dir)) {
       // 国服官方数据源：没有 .wz 列表，显示数据源状态。
       // 转换按需进行——一个「转换缺失数据」按钮把缺的 nx 一次性批量排队，
       // 不再扫描后自动全量重转（全量要 1 小时上下，只测怀旧服找图时不需要等）。
-      const cn = d.cn;
+      const cn = d.cn || {};
       const cls = d.cls || null;
       const wzjs = d.wzjs || null;
+      const assets = d.assets || null;
+      const icons = d.icons || null;
+      const frames = d.frames || null;
       const dmg = d.dmg || null;
       const pp = d.player_pool || null;
+      HAS_CLS = !!(cls && cls.dir);
+      CN_READY = !!(cn.map_nx && cn.string_nx);
+      const cv = $("#ws-cv");
+      if (cv) {
+        cv.textContent = HAS_CLS ? "⬇ 转换怀旧服素材" : "⬇ 转换缺失数据";
+        cv.title = HAS_CLS
+          ? "只转换怀旧服：人物 / 怪物 / 宠物 / 技能 / 特效素材目录与全部帧缓存 + 掉落图标 + 小地图库 + 大图库；不转换国服 .nx"
+          : "把缺失的 .nx 和地图缓存按需补齐";
+      }
       // 收集所有缺失项；怀旧服小地图库/大图库/伤害数字库/玩家外观池没建好也算「缺失」，
       // 一起交给后端一键备齐（大图库 stale = 客户端更新过，也要重建）
       const missing = [];
@@ -1887,25 +2014,81 @@ async function scan() {
       CN_MISSING = missing;
       CN_NEED_CLS = !!(cls && cls.dir && !cls.ready && !cls.building);
       CN_NEED_WZJS = !!(wzjs && wzjs.dir && !wzjs.ready && !wzjs.building);
+      CN_NEED_ASSETS = !!(assets && assets.dir && !assets.ready && !assets.building);
+      CN_NEED_ICONS = !!(icons && icons.dir && !icons.ready && !icons.building);
+      CN_NEED_FRAMES = !!(frames && frames.dir && !frames.ready && !frames.building);
       CN_NEED_DMG = !!(dmg && dmg.dir && !dmg.ready);
       // available=false 表示连 Character.nx 都没有，此时不该把「转换缺失数据」
       // 按钮点亮（点了也建不出池），等人物素材转好再说
       CN_NEED_POOL = !!(pp && pp.available !== false && !pp.ready && !pp.building);
       // 栏里的小提示：缺东西时才出现（没什么可转就不用占地方）
       const hcv = $("#ws-cv");
-      if (hcv) hcv.hidden = !(missing.length || CN_NEED_CLS || CN_NEED_WZJS || CN_NEED_DMG || CN_NEED_POOL);
+      if (hcv) hcv.hidden = HAS_CLS
+        ? !(CN_NEED_CLS || CN_NEED_WZJS || CN_NEED_ASSETS || CN_NEED_ICONS || CN_NEED_FRAMES)
+        : !(missing.length || CN_NEED_DMG || CN_NEED_POOL);
       const clsRow = cls && cls.dir ? `
         <tr><td>怀旧服小地图库（mxdclassic 的 canvas 素材，怀旧服找图用）</td>
             <td>${cls.ready ? `<span class="ok">已建好（${cls.count} 张）</span>`
-                : (cls.building ? '<span class="ok">构建中…</span>' : '<span class="miss">未建（点「转换缺失数据」会自动建）</span>')}</td>
+                : (cls.building ? '<span class="ok">构建中…</span>' : '<span class="miss">未建（点「转换怀旧服素材」自动建）</span>')}</td>
             <td></td></tr>` : "";
       const wzjsRow = wzjs && wzjs.dir ? `
         <tr><td>怀旧服大图库（WZJS ${wzjs.count || 1750} 张地图，渲染完整大图用）</td>
             <td>${wzjs.ready ? `<span class="ok">已建好（${wzjs.count} 张）</span>`
                 : (wzjs.building ? '<span class="ok">构建中…</span>'
                 : (wzjs.stale ? '<span class="miss">需重建 —— 客户端资源库已变化（游戏更新过）</span>'
-                : '<span class="miss">未建（点「转换缺失数据」会自动建）</span>'))}</td>
+                : '<span class="miss">未建（点「转换怀旧服素材」自动建）</span>'))}</td>
             <td></td></tr>` : "";
+      const clsAssetRow = (k, label) => {
+        const a = (assets && assets.categories && assets.categories[k]) || null;
+        if (!assets || !assets.dir) return "";
+        const body = assets.ready
+          ? `<span class="ok">已转换（${(a && a.count) || 0} 个 / ${(a && a.frames) || 0} 帧）</span>`
+          : assets.building
+            ? `<span class="ok">转换中… ${assets.done || 0}/${assets.total || "…"}</span>`
+            : assets.stale
+              ? '<span class="miss">需重建 —— 客户端资源包已变化</span>'
+              : '<span class="miss">未转换（点「转换怀旧服素材」）</span>';
+        return `<tr><td>${label}</td><td>${body}</td><td></td></tr>`;
+      };
+      const assetsRows = assets && assets.dir ? [
+        clsAssetRow("character", "怀旧服人物素材（肤色 / 发型 / 脸 / 服装 / 武器等）"),
+        clsAssetRow("mob", "怀旧服怪物素材"),
+        clsAssetRow("pet", "怀旧服宠物素材"),
+        clsAssetRow("skill", "怀旧服技能特效"),
+        clsAssetRow("effect", "怀旧服通用特效"),
+      ].join("") : "";
+      const iconsRow = icons && icons.dir ? `
+        <tr><td>怀旧服掉落物图标库（掉落图鉴 + 地图掉落合成用）</td>
+            <td>${icons.ready ? `<span class="ok">已建好</span>`
+                : (icons.building ? `<span class="ok">提取中… ${icons.done || 0}/${icons.total || "…"}</span>`
+                : `<span class="miss">未建（点「转换怀旧服素材」自动建）</span>`)}</td>
+            <td></td></tr>` : "";
+      const framesRow = frames && frames.dir ? `
+        <tr><td>怀旧服全部素材帧缓存（人物 / 怪物 / 宠物 / 技能 / 特效，打开即读 PNG）</td>
+            <td>${frames.ready ? `<span class="ok">已预热（${frames.total || frames.done || 0} 帧）</span>`
+                : (frames.building ? `<span class="ok">预热中… ${frames.done || 0}/${frames.total || "…"}</span>`
+                : `<span class="miss">未预热（点「转换怀旧服素材」自动建）</span>`)}</td>
+            <td></td></tr>` : "";
+      CLS_ANY_READY = !!(cls && cls.ready) || !!(wzjs && wzjs.ready)
+                       || !!(assets && assets.ready);
+      const clsModeReady = HAS_CLS && CLS_ANY_READY;
+      let modeChanged = false;
+      // 已选数据源不可用但另一边可用时自动切换，避免刷新后停在一个空库。
+      if (!CLSMODE && !CN_READY && clsModeReady) {
+        CLSMODE = true;
+        modeChanged = true;
+      } else if (CLSMODE && !clsModeReady && CN_READY) {
+        CLSMODE = false;
+        modeChanged = true;
+      } else if (clsModeReady && !CLSMODE
+                 && localStorage.getItem("wt_datamode") === null) {
+        CLSMODE = true;
+        modeChanged = true;
+      }
+      if (modeChanged) {
+        try { localStorage.setItem("wt_datamode", CLSMODE ? "cls" : "mod"); } catch (e) {}
+      }
+      syncDataModeButtons();
       const dmgRow = dmg && dmg.dir ? `
         <tr><td>伤害数字库（Effect/BasicEff 的 No* 数字集，伤害数字页签用）</td>
             <td>${dmg.ready ? `<span class="ok">已建好（${dmg.count} 套）</span>`
@@ -1919,25 +2102,12 @@ async function scan() {
                 : (pp.available === false ? '<span class="miss">缺 Character.nx，先转换人物素材</span>'
                 : '<span class="miss">未建（导出会慢几十倍，点「转换缺失数据」自动建）</span>'))}</td>
             <td></td></tr>` : "";
-      $("#ws-state").innerHTML =
-        `数据源：<b>${WS}</b> · 🇨🇳 国服官方数据（自动定位 ${cn.data}）`;
-      $("#ws-mini").textContent = `国服官方 · ${cn.map_nx ? "已转换" : "待转换"}`;
-      $("#wz-table").innerHTML = `
-        <table><tr><th>数据源</th><th>状态</th><th style="text-align:right">${(missing.length || CN_NEED_CLS || CN_NEED_WZJS || CN_NEED_DMG || CN_NEED_POOL)
-            ? `<button class="mini" id="cn-cv-only"
-                title="只转换国服：缺的 .nx、伤害数字库和玩家外观池；不建怀旧服缓存">只转国服</button>
-               <button class="mini" id="cn-cv-cls"
-                title="只构建怀旧服：小地图库和大图库；不转换国服 .nx">只转怀旧服</button>
-               <button class="mini" id="cn-cv-all"
-                title="国服 + 怀旧服一起补齐（原来的转换缺失数据）">两个一起</button>`
-            : ""}</th></tr>
+      const clsMapRows = HAS_CLS ? clsRow + wzjsRow + iconsRow + framesRow : "";
+      const cnRows = HAS_CLS ? "" : `
         <tr><td>Map.nx（全量 10 分片 + Back/Tile/Obj 位图，约 23 GB）</td>
             <td>${cn.map_nx ? `<span class="ok">已转换（${cn.map_nx_mb} MB）</span>` : '<span class="miss">未转换</span>'}</td>
             <td></td></tr>
-        ${clsRow}
-        ${wzjsRow}
-        ${dmgRow}
-        ${ppRow}
+        ${clsRow}${wzjsRow}${dmgRow}${ppRow}
         <tr><td>String.nx（地图名等中文表）</td>
             <td>${cn.string_nx ? '<span class="ok">已转换</span>' : '<span class="miss">未转换</span>'}</td>
             <td></td></tr>
@@ -1955,20 +2125,50 @@ async function scan() {
             <td></td></tr>
         <tr><td>Pet.nx（宠物素材，${cn.pet_nx ? cn.pet_nx_mb + " MB" : "约 200 MB"}）</td>
             <td>${cn.pet_nx ? '<span class="ok">已转换</span>' : '<span class="miss">未转换</span>'}</td>
-            <td></td></tr>
+            <td></td></tr>`;
+      const cnSummary = HAS_CLS ? `<tr><td>国服 .nx（当前模式不依赖；点「只转国服 / 两个一起」才按需转换）</td>
+            <td><span class="muted">未启用</span></td><td></td></tr>` : "";
+      $("#ws-state").innerHTML = HAS_CLS
+        ? `数据源：<b>${WS}</b> · 怀旧服客户端（直接读取 unity 资源包）`
+        : `数据源：<b>${WS}</b> · 🇨🇳 国服官方数据（自动定位 ${cn.data}）`;
+      $("#ws-mini").textContent = HAS_CLS
+        ? `怀旧服 · ${CLS_ANY_READY ? "素材已就绪" : "待转换"}`
+        : `国服官方 · ${cn.map_nx ? "已转换" : "待转换"}`;
+      $("#wz-table").innerHTML = `
+        <table><tr><th>${HAS_CLS ? "怀旧服素材（不转换国服 .nx）" : "数据源"}</th>
+          <th>状态</th><th style="text-align:right">${HAS_CLS
+            ? `<button class="primary mini" id="cn-cv-cls"
+                 title="只转换怀旧服：素材目录、全部逐帧 PNG 缓存、掉落图标、小地图库和大图库；不触碰国服 .nx">⬇ 转换怀旧服素材</button>
+               <button class="mini" id="cn-cv-only"
+                 title="可选：只转换国服 .nx，不处理怀旧服">只转国服</button>
+               <button class="mini" id="cn-cv-all"
+                 title="可选：国服 .nx + 怀旧服素材一起补齐">两个一起</button>`
+            : ((missing.length || CN_NEED_CLS || CN_NEED_WZJS || CN_NEED_DMG || CN_NEED_POOL)
+              ? `<button class="mini" id="cn-cv-only">只转国服</button>
+                 <button class="mini" id="cn-cv-cls">只转怀旧服</button>
+                 <button class="mini" id="cn-cv-all">两个一起</button>` : "")}</th></tr>
+        ${HAS_CLS ? assetsRows : ""}
+        ${clsMapRows}${cnRows}${cnSummary}
         <tr><td>清除全部数据（转换产物 + 小地图库 + 怀旧服库；.exports 导出成品不动）</td>
             <td></td>
             <td style="text-align:right"><button class="mini" id="wipe-go"
                 title="把 .cache 彻底删干净（数据量大时要几分钟）——之后点「⬇ 转换缺失数据」重转">🗑 清除</button></td></tr>
         </table>
-        <div class="muted" style="margin-top:6px">缺数据时点右上角「⬇ 转换缺失数据」，缺的 nx 一次转上、怀旧服小地图库和伤害数字库也自动建，进度条实时显示。地图 / 找图 / 怪物素材 / 宠物素材 / 人物素材 / 技能特效 / 伤害数字页签均已支持（官方把怪物数值打包在加密包里，等级/血量显示为 0）。</div>`;
-      // 地图/找图至少要有 Map.nx + String.nx 才算能浏览
-      MAPREADY = !!(cn.map_nx && cn.string_nx);
+        <div class="muted" style="margin-top:6px">${HAS_CLS
+          ? "当前只处理怀旧服素材：人物、怪物、宠物、技能、特效、全部逐帧 PNG 缓存、掉落图标、地图小图与 WZJS 大图。国服 .nx 不会自动转换，也不会混进怀旧服素材。"
+          : "缺数据时点右上角「⬇ 转换缺失数据」，缺的 nx 一次转上、怀旧服小地图库和伤害数字库也自动建，进度条实时显示。地图 / 找图 / 怪物素材 / 宠物素材 / 人物素材 / 技能特效 / 伤害数字页签均已支持（官方把怪物数值打包在加密包里，等级/血量显示为 0）。"}</div>`;
+      MAPREADY = CLSMODE ? clsModeReady : CN_READY;
       refreshLock();
-      loadLists();
+      if (modeChanged) dataModeSync(); else loadLists();
       return;
     }
     $("#ws-state").innerHTML = `数据源：<b>${WS}</b> · ${d.wz.length} 个 .wz`;
+    HAS_CLS = false; CLS_ANY_READY = false;
+    CN_NEED_ICONS = false;
+    CN_NEED_FRAMES = false;
+    CN_READY = d.wz.some((f) => f.name === "Map.wz" && f.nx)
+               && d.wz.some((f) => f.name === "String.wz" && f.nx);
+    syncDataModeButtons();
     const hcv2 = $("#ws-cv"); if (hcv2) hcv2.hidden = true;
     $("#ws-mini").textContent = `${WS.split(/[\\/]/).pop()} · ${d.wz.length} 个 .wz`;
     const rows = d.wz.map((f) => `
@@ -2036,6 +2236,9 @@ async function wipeData() {
     // 数据和工作区记忆都清了：输入框/状态面板回到「尚未选择」
     $("#ws-path").value = "";
     WS = null; CN = false; MAPS = []; MAP_LV = {};   // 数据清空了：推荐等级表一并失效
+    HAS_CLS = false; CLS_ANY_READY = false;
+    CN_NEED_ICONS = false;
+    CN_NEED_FRAMES = false;
     CLS_MAPS = null; CLS_MAP_LV = {}; CLS_LIFE = null; CLS_WZJS = false;
     CLS_WZJS_STALE = false;   // 怀旧服各缓存（列表/等级/刷怪/就绪态）一并失效
     DMG.sets = null; DMG.sel = null;   // 伤害数字库也清了，切进页签时重新拉
@@ -2074,12 +2277,23 @@ async function tickProgress() {
     ? { name: p.cls.stage || "怀旧服小地图库", done: p.cls.done, total: p.cls.total }
     : p.clsmap && p.clsmap.running
     ? { name: p.clsmap.stage || "怀旧服大图库（WZJS 地图）", done: p.clsmap.done, total: p.clsmap.total }
+    : p.assets && p.assets.running
+    ? { name: p.assets.stage || "怀旧服素材目录", done: p.assets.done, total: p.assets.total }
+    : p.icons && p.icons.running
+    ? { name: p.icons.stage || "提取掉落物图标", done: p.icons.done, total: p.icons.total }
+    : p.frames && p.frames.running
+    ? { name: p.frames.stage || "缓存怀旧服全部素材帧", done: p.frames.done, total: p.frames.total }
+    : p.assetx && p.assetx.running
+    ? { name: p.assetx.stage || "导出怀旧服素材", done: p.assetx.done, total: p.assetx.total }
     : p.convert.running
     ? { name: p.convert.stage || "转换", done: p.convert.done, total: p.convert.total, frac: p.convert.frac || 0 }
     : null;
   // 转换/建库进行中：转换与清除按钮都禁用（防止重复排队或删掉正在写的数据）
   const busy = !!(p.convert.running || p.minimap.running || p.auto.running
-                  || (p.cls && p.cls.running) || (p.clsmap && p.clsmap.running));
+                  || (p.cls && p.cls.running) || (p.clsmap && p.clsmap.running)
+                  || (p.assets && p.assets.running) || (p.icons && p.icons.running)
+                  || (p.frames && p.frames.running)
+                  || (p.assetx && p.assetx.running));
   if (busy !== BUSY) { BUSY = busy; refreshLock(); }   // 导入中锁住下方浏览区
   ["#cn-cv-only", "#cn-cv-cls", "#cn-cv-all"].forEach((sel) => {
     const b = $(sel); if (b) b.disabled = busy;
@@ -2107,13 +2321,19 @@ async function tickProgress() {
   if (!seg) {
     clearInterval(PTIMER); PTIMER = null;
     const bad = p.convert.error || p.minimap.error || (p.cls && p.cls.error)
-                || (p.clsmap && p.clsmap.error);
+                || (p.clsmap && p.clsmap.error) || (p.assets && p.assets.error)
+                || (p.icons && p.icons.error)
+                || (p.frames && p.frames.error)
+                || (p.assetx && p.assetx.error);
     $("#prog-stage").textContent = bad ? "出错" : "已完成";
     $("#prog-pct").textContent = "";
     $("#prog-sub").textContent = bad
       || ((p.ready ? "小地图库就绪：可以浏览地图、找图、导出小地图了" : "")
           + (p.cls && p.cls.ready ? "；怀旧服找图也就绪" : "")
-          + (p.clsmap && p.clsmap.ready ? "；怀旧服大图也就绪" : ""));
+          + (p.clsmap && p.clsmap.ready ? "；怀旧服大图也就绪" : "")
+          + (p.assets && p.assets.ready ? "；怀旧服人物/怪物/宠物/技能/特效素材也就绪" : "")
+          + (p.icons && p.icons.ready ? "；怀旧服掉落图标也就绪" : "")
+          + (p.frames && p.frames.ready ? "；全部素材帧缓存也就绪" : ""));
     bar.classList.remove("indet");
     fill.style.width = "100%";
     if (bad) fill.style.background = "#c0392b";
@@ -2291,8 +2511,8 @@ const MD = { all: null, filt: "all", sel: null, data: null, zoom: 1,
 
 async function mdEnsureList() {
   if (MD.all) return MD.all;
-  const d = await api("/api/mobs");
-  MD.all = d.mobs || [];
+  const d = await api(CLSMODE ? "/api/cls/assets?cat=mob" : "/api/mobs");
+  MD.all = CLSMODE ? (d.items || []) : (d.mobs || []);
   return MD.all;
 }
 
@@ -2307,8 +2527,8 @@ async function mdOpen(kindId) {
       return;
     }
   }
-  // 怀旧服模式下打开怪物面板：默认套「怀旧服」筛选（用户手动换过 chip 就尊重用户）
-  if (CLSMODE && !MD.user) setMdFilt("cls"); else mdRenderList();
+  // 怀旧服模式直接使用怀旧服资源包列表，不再套国服名单筛选。
+  if (CLSMODE) setMdFilt("all"); else mdRenderList();
   if (kindId) {
     const m = MD.all.find((x) => x.id === String(kindId).replace(/^0+/, "") || x.id === String(kindId));
     if (m) mdSelect(m);
@@ -2318,7 +2538,7 @@ async function mdOpen(kindId) {
 function mdRenderList() {
   const q = ($("#md-q").value || "").trim().toLowerCase();
   let items = (MD.all || []).filter((m) => m.img_ok !== false);   // 无帧怪（只有 thumbnail）不进列表
-  if (MD.filt === "cls") {                                        // 怀旧服实装名单（去前导零 id 对齐）
+  if (MD.filt === "cls" && !CLSMODE) {                            // 现代库套怀旧服实装名单
     if (!CLS_TAB) { clsTables().then(() => mdRenderList()); }
     else items = items.filter((m) => CLS_TAB.mob.has(noZero(m.id)));
   }
@@ -2357,10 +2577,13 @@ async function mdSelect(m) {
   det.innerHTML = `<div>怪物 <b>${m.id}</b> · ${m.name || "（无名）"}${lvTag}<br>
     <span class="muted">正在导出动画帧 …</span></div>`;
   try {
-    const d = await api("/api/mob/export", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ raw: m.raw || m.id, preview: true }),
-    });
+    const d = CLSMODE
+      ? await api("/api/cls/asset?cat=mob&group=" + encodeURIComponent(m.group || "all") +
+                  "&id=" + encodeURIComponent(m.id))
+      : await api("/api/mob/export", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ raw: m.raw || m.id, preview: true }),
+        });
     if (MD.sel !== m) return;              // 期间又点了别的怪
     MD.data = d;
     mdRenderDetail(det, m);
@@ -2380,6 +2603,17 @@ function mdAnimBox(frames) {
   return { minx, miny, W: Math.round(maxx - minx), H: Math.round(maxy - miny) };
 }
 
+/* 同一动作帧可能由衣身、袖子等多个图层组成；先按帧号归组再叠加。 */
+function mdFrameGroups(frames) {
+  const byFrame = new Map();
+  for (const f of frames || []) {
+    const no = Number.isFinite(+f.frame) ? +f.frame : 0;
+    if (!byFrame.has(no)) byFrame.set(no, []);
+    byFrame.get(no).push(f);
+  }
+  return [...byFrame.entries()].sort((a, b) => a[0] - b[0]).map((x) => x[1]);
+}
+
 function mdGroupAnims(frames) {
   const g = new Map();
   for (const f of frames) {
@@ -2390,11 +2624,15 @@ function mdGroupAnims(frames) {
   return g;
 }
 
-function mdCellHTML(f, box, Z) {
-  const left = (-f.ox - box.minx) * Z, top = (-f.oy - box.miny) * Z;
+function mdCellHTML(layers, box, Z) {
+  const f = layers[0];
+  const imgs = layers.map((x) => {
+    const left = (-x.ox - box.minx) * Z, top = (-x.oy - box.miny) * Z;
+    return `<img src="${x.url}" style="left:${left}px;top:${top}px;width:${x.w * Z}px;height:${x.h * Z}px">`;
+  }).join("");
   return `<figure class="fcell" style="margin:0"><div class="fbx"
       style="width:${box.W * Z}px;height:${box.H * Z}px">
-      <img src="${f.url}" style="left:${left}px;top:${top}px;width:${f.w * Z}px;height:${f.h * Z}px">
+      ${imgs}
     </div><figcaption class="fcap">${f.anim}_${String(f.frame).padStart(2, "0")} ${f.w}×${f.h}</figcaption></figure>`;
 }
 
@@ -2441,10 +2679,11 @@ function mdRenderDetail(det, m) {
     let html = "";
     for (const [an, fs] of groups) {
       const box = mdAnimBox(fs);
+      const frameGroups = mdFrameGroups(fs);
       html += `<div class="animgrp"><div class="ahead">
           <span class="aname">${an}</span>
-          <span class="muted">${fs.length} 帧 · 整体包围盒 ${box.W}×${box.H}（游戏内）</span></div>
-        <div class="fgrid">${fs.map((f) => mdCellHTML(f, box, Z)).join("")}</div></div>`;
+          <span class="muted">${frameGroups.length} 帧 · 整体包围盒 ${box.W}×${box.H}（游戏内）</span></div>
+        <div class="fgrid">${frameGroups.map((layers) => mdCellHTML(layers, box, Z)).join("")}</div></div>`;
     }
     animHost.innerHTML = html;
     drawPlayer();
@@ -2531,10 +2770,10 @@ function mdPlay(key, stage, Z) {
   const fs = groups.get(key);
   if (!fs) return;
   const box = mdAnimBox(fs);
+  const frameGroups = mdFrameGroups(fs);
   stage.style.width = box.W * Z + "px";
   stage.style.height = box.H * Z + "px";
   stage.innerHTML = "";
-  const img = document.createElement("img");
   const ax = -box.minx * Z, ay = -box.miny * Z;
   if ($("#md-gline")?.checked) {           // 地面线/原点圆点：默认关闭的对齐参考
     const gl = document.createElement("div");
@@ -2543,18 +2782,29 @@ function mdPlay(key, stage, Z) {
     ad.className = "adot"; ad.style.left = ax - 2 + "px"; ad.style.top = ay - 2 + "px";
     stage.append(gl, ad);
   }
-  stage.append(img);
+  const maxLayers = Math.max(...frameGroups.map((x) => x.length));
+  const imgs = Array.from({ length: maxLayers }, () => {
+    const img = document.createElement("img");
+    stage.append(img);
+    return img;
+  });
   let i = 0;
   const step = () => {
     if (gen !== MD.gen) return;            // 换了怪/动作/缩放就停
-    const f = fs[i % fs.length];
-    img.src = f.url;
-    img.style.left = (-f.ox - box.minx) * Z + "px";
-    img.style.top = (-f.oy - box.miny) * Z + "px";
-    img.style.width = f.w * Z + "px";
-    img.style.height = f.h * Z + "px";
+    const layers = frameGroups[i % frameGroups.length];
+    imgs.forEach((img, li) => {
+      const f = layers[li];
+      img.hidden = !f;
+      if (!f) return;
+      img.src = f.url;
+      img.style.left = (-f.ox - box.minx) * Z + "px";
+      img.style.top = (-f.oy - box.miny) * Z + "px";
+      img.style.width = f.w * Z + "px";
+      img.style.height = f.h * Z + "px";
+    });
     i++;
-    MD.timer = setTimeout(step, f.delay > 0 ? f.delay : 120);
+    const delay = layers[0].delay;
+    MD.timer = setTimeout(step, delay > 0 ? delay : 120);
   };
   step();
 }
@@ -2563,10 +2813,15 @@ async function mdExport(m, btn) {
   const out = $("#md-out") || $("#md-detail");
   if (btn) { btn.disabled = true; btn.textContent = "导出中…"; }
   try {
-    const d = await api("/api/mob/export", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ raw: m.raw || m.id, preview: false }),
-    });
+    const d = CLSMODE
+      ? await api("/api/cls/asset/export", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ cat: "mob", group: m.group || "all", id: m.id }),
+        })
+      : await api("/api/mob/export", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ raw: m.raw || m.id, preview: false }),
+        });
     const link = d.link ? `（链接怪 → 画面同 ${d.link.to}）` : "";
     out.innerHTML = `✅ 已导出 <b>${d.count}</b> 帧 ${link} → <code>${d.dir}</code>`;
   } catch (e) {
@@ -2580,7 +2835,7 @@ async function mdExport(m, btn) {
    职业 → 技能列表（String 中文名）→ 特效序列（effect/ball/hit/screen/…）
    逐帧播放（按锚点对齐）→ 导出逐帧 PNG + manifest.json。 */
 const SK = { jobs: null, job: null, items: [], sel: null, data: null,
-             timer: null, gen: 0, filt: "all" };
+             timer: null, gen: 0, filt: "all", frameMode: "all" };
 const SK_LAYER = {
   target:     { label: "命中/贴怪", color: "#ff8a8a" },
   projectile: { label: "弹道",       color: "#ffc857" },
@@ -2597,11 +2852,43 @@ function skLayerHtml(seq) {
   return `<span class="layertag" style="color:${L.color}">${L.label}</span>`;
 }
 
+function skSeqKind(seq) {
+  const L = (seq && seq.layer) || "unknown";
+  if (L === "target") return "target";
+  if (L === "number" || L === "tile" || L === "screen" || L === "projectile")
+    return "other";
+  return "ally";                      // caster / summon / unknown：自身或盟友侧
+}
+
+function skItemKinds(s) {
+  const acts = (s.effects || s.actions || []).map((x) => String(x || "").toLowerCase());
+  const target = acts.some((a) => /^(hit|affected|specialaffected|mob)/.test(a));
+  const ally = acts.some((a) =>
+    /^(effect|summon|dispel|heal|buff|ball|caster|screen|tile)/.test(a));
+  return { target, ally };
+}
+
+function skModeMatches(s) {
+  const m = SK.frameMode || "all";
+  if (m === "all") return true;
+  const k = skItemKinds(s);
+  if (m === "target") return k.target;
+  if (m === "ally") return k.ally;
+  return k.target && k.ally;           // both：两种都有
+}
+
+function setSkFrameMode(v) {
+  SK.frameMode = v || "all";
+  $$(".sk-scope").forEach((x) => x.classList.toggle("on", x.dataset.v === SK.frameMode));
+  skRenderList();
+  if (SK.sel && SK.data) skRenderDetail($("#sk-detail"), SK.sel);
+}
+
 async function skOpen() {
   if (SK.jobs) { skJobs(); return; }
   $("#sk-list").innerHTML = '<span class="muted" style="padding:10px;display:block">读取职业列表…</span>';
   try {
-    const d = await api("/api/skill/jobs");
+    const d = await api(CLSMODE ? "/api/cls/assets?cat=skill" : "/api/skill/jobs");
     SK.jobs = (d.jobs || []).filter((j) => j.skills > 0);
     skJobs();
   } catch (e) {
@@ -2609,17 +2896,67 @@ async function skOpen() {
   }
 }
 
+const SK_JOB_NAME = {
+  "000": "新手 / 通用", "100": "战士", "110": "剑客", "111": "勇士", "112": "英雄",
+  "120": "骑士", "121": "白骑士", "122": "圣骑士", "130": "枪战士", "131": "龙骑士", "132": "黑骑士",
+  "200": "魔法师", "210": "火毒法师", "211": "火毒魔导师", "212": "火毒大魔导",
+  "220": "冰雷法师", "221": "冰雷魔导师", "222": "冰雷大魔导", "230": "牧师", "231": "祭司", "232": "主教",
+  "300": "弓箭手", "310": "猎手", "311": "游侠", "312": "神射手", "320": "弩弓手", "321": "狙击手", "322": "神弩手",
+  "400": "飞侠", "410": "刺客", "411": "侠客", "412": "夜行者", "420": "侠盗", "421": "独行客", "422": "隐士",
+  "500": "海盗", "510": "格斗家", "511": "拳圣", "512": "斗神", "520": "枪手", "521": "大枪手", "522": "船长",
+  "800": "通用 / 测试技能", "900": "特殊技能",
+  "1000": "冒险家通用", "1100": "战士（新）", "1110": "剑客（新）", "1111": "勇士（新）",
+  "1200": "魔法师（新）", "1210": "火毒法师（新）", "1211": "火毒魔导师（新）",
+  "1300": "弓箭手（新）", "1310": "猎手（新）", "1311": "游侠（新）",
+  "1400": "飞侠（新）", "1410": "刺客（新）", "1411": "侠客（新）",
+  "1500": "海盗（新）", "1510": "格斗家（新）", "1511": "拳圣（新）",
+  "2000": "通用 / 教程", "2100": "战神·基础", "2110": "战神·一转", "2111": "战神·二转", "2112": "战神·三转",
+  "2200": "龙神·基础", "2210": "龙神·一转", "2211": "龙神·二转", "2212": "龙神·三转",
+  "2213": "龙神·四转", "2214": "龙神·五转", "2215": "龙神·六转", "2216": "龙神·七转",
+  "2217": "龙神·八转", "2218": "龙神·九转",
+  "800000": "系统 / 占位技能", "attacktype": "攻击类型", "dragon": "龙技能",
+  "itemskill": "道具技能", "mobskill": "怪物技能"
+};
+
+/* 怀旧服职业进阶等级：一转 10-30、二转 30-70、三转 70-120、四转 120-200。 */
+const SK_JOB_LEVEL = {
+  "000": "Lv.1-10",
+  "100": "Lv.10-30", "200": "Lv.10-30", "300": "Lv.10-30", "400": "Lv.10-30", "500": "Lv.10-30",
+  "110": "Lv.30-70", "120": "Lv.30-70", "130": "Lv.30-70",
+  "210": "Lv.30-70", "220": "Lv.30-70", "230": "Lv.30-70",
+  "310": "Lv.30-70", "320": "Lv.30-70", "410": "Lv.30-70", "420": "Lv.30-70",
+  "510": "Lv.30-70", "520": "Lv.30-70",
+  "111": "Lv.70-120", "121": "Lv.70-120", "131": "Lv.70-120",
+  "211": "Lv.70-120", "221": "Lv.70-120", "231": "Lv.70-120",
+  "311": "Lv.70-120", "321": "Lv.70-120", "411": "Lv.70-120", "421": "Lv.70-120",
+  "511": "Lv.70-120", "521": "Lv.70-120",
+  "112": "Lv.120-200", "122": "Lv.120-200", "132": "Lv.120-200",
+  "212": "Lv.120-200", "222": "Lv.120-200", "232": "Lv.120-200",
+  "312": "Lv.120-200", "322": "Lv.120-200", "412": "Lv.120-200", "422": "Lv.120-200",
+  "512": "Lv.120-200", "522": "Lv.120-200",
+  "1100": "Lv.10-30", "1200": "Lv.10-30", "1300": "Lv.10-30", "1400": "Lv.10-30", "1500": "Lv.10-30",
+  "1110": "Lv.30-70", "1210": "Lv.30-70", "1310": "Lv.30-70", "1410": "Lv.30-70", "1510": "Lv.30-70",
+  "1111": "Lv.70-120", "1211": "Lv.70-120", "1311": "Lv.70-120", "1411": "Lv.70-120", "1511": "Lv.70-120"
+};
+
+function skJobLabel(id) {
+  return SK_JOB_NAME[String(id)] || (String(id).startsWith("800") ? "系统技能" : "其他职业");
+}
+
 function skJobs() {
   const sel = $("#sk-job");
-  sel.innerHTML = (SK.jobs || []).map((j) =>
-    `<option value="${j.id}">${j.id}（${j.skills} 技能）</option>`).join("");
+  sel.innerHTML = (SK.jobs || []).map((j) => {
+    const lv = SK_JOB_LEVEL[String(j.id)];
+    return `<option value="${j.id}">${esc(skJobLabel(j.id))}`
+      + (lv ? ` · ${esc(lv)}` : "")
+      + ` · ${j.id}（${j.skills} 技能）</option>`;
+  }).join("");
   if (!SK.jobs?.length) {
-    $("#sk-list").innerHTML = '<span class="muted" style="padding:10px;display:block">还没有职业数据（Skill.nx 未转换）</span>';
+    $("#sk-list").innerHTML = `<span class="muted" style="padding:10px;display:block">还没有职业数据${CLSMODE ? "（先转换怀旧服素材）" : "（Skill.nx 未转换）"}</span>`;
     return;
   }
   sel.onchange = () => skPickJob(sel.value);
-  // 怀旧服模式下打开技能面板：默认套「怀旧服」筛选（用户手动换过 chip 就尊重用户）
-  if (CLSMODE && !SK.user) setSkFilt("cls");
+  if (CLSMODE) setSkFilt("all");
   skPickJob(SK.job || sel.value);
 }
 
@@ -2628,7 +2965,9 @@ async function skPickJob(job) {
   $("#sk-job").value = job;
   $("#sk-list").innerHTML = '<span class="muted" style="padding:10px;display:block">读取技能列表…</span>';
   try {
-    const d = await api("/api/skill/list?job=" + encodeURIComponent(job));
+    const d = await api(CLSMODE
+      ? "/api/cls/assets?cat=skill&group=" + encodeURIComponent(job)
+      : "/api/skill/list?job=" + encodeURIComponent(job));
     if (SK.job !== job) return;
     SK.items = d.items || [];
     skRenderList();
@@ -2639,19 +2978,20 @@ async function skPickJob(job) {
 
 function skRenderList() {
   const q = ($("#sk-q").value || "").trim().toLowerCase();
-  let items = SK.items.filter((s) => s.effects?.length);
-  if (SK.filt === "cls") {                                        // 怀旧服实装技能名单
+  let items = CLSMODE ? SK.items.slice() : SK.items.filter((s) => s.effects?.length);
+  if (SK.filt === "cls" && !CLSMODE) {                            // 现代库套怀旧服实装名单
     if (!CLS_TAB) { clsTables().then(() => skRenderList()); }
     else items = items.filter((s) => CLS_TAB.skill.has(noZero(s.id)));
   }
   if (q) items = items.filter((s) => s.id.includes(q) ||
                                   (s.name || "").toLowerCase().includes(q));
+  items = items.filter(skModeMatches);
   $("#sk-count").textContent = SK.filt === "cls" && CLS_TAB && !CLS_TAB.skill.size
     ? `${items.length} 技能（怀旧服名单没加载）`
     : `${items.length} 技能`;
   const el = $("#sk-list");
   el.innerHTML = items.slice(0, 600).map((s) => {
-    const eff = (s.effects || []).slice(0, 3).join(" / ");
+    const eff = (s.effects || s.actions || []).slice(0, 3).join(" / ");
     return `<div class="it" data-id="${s.id}" title="${eff}">
       <span class="id">${s.id}</span><span class="nm">${s.name || ""}</span></div>`;
   }).join("") || '<div class="muted" style="padding:10px">没有匹配</div>';
@@ -2672,8 +3012,11 @@ async function skSelect(s) {
   det.innerHTML = `<div>技能 <b>${s.id}</b> · ${s.name || "（无名）"}<br>
     <span class="muted">正在导出特效帧 …</span></div>`;
   try {
-    const d = await api("/api/skill/frames?job=" + encodeURIComponent(SK.job) +
-                        "&skill=" + encodeURIComponent(s.id));
+    const d = CLSMODE
+      ? await api("/api/cls/asset?cat=skill&group=" + encodeURIComponent(SK.job) +
+                  "&id=" + encodeURIComponent(s.id))
+      : await api("/api/skill/frames?job=" + encodeURIComponent(SK.job) +
+                  "&skill=" + encodeURIComponent(s.id));
     if (SK.sel !== s) return;
     SK.data = d;
     skRenderDetail(det, s);
@@ -2694,10 +3037,18 @@ function skAnimBox(frames) {
 }
 
 function skRenderDetail(det, s) {
-  const seqs = (SK.data.manifest && SK.data.manifest.seqs) || [];
+  const allSeqs = (SK.data.manifest && SK.data.manifest.seqs) || [];
+  const m = SK.frameMode || "all";
+  const seqs = allSeqs.filter((q) => {
+    const k = skSeqKind(q);
+    if (m === "all") return true;
+    if (m === "target") return k === "target";
+    if (m === "ally") return k === "ally";
+    return k === "target" || k === "ally";
+  });
   if (!seqs.length) {
     det.innerHTML = `<div>技能 <b>${s.id}</b> · ${s.name || ""}</div>
-      <span class="muted">这个技能没有特效帧（只有图标）。</span>`;
+      <span class="muted">这个技能没有符合「${$(".sk-scope.on")?.textContent || "全部特效"}」的特效帧。</span>`;
     return;
   }
   det.innerHTML = `<div class="flexline"><div>技能 <b>${s.id}</b> · ${s.name || "（无名）"}<br>
@@ -2791,10 +3142,15 @@ async function skExport(btn) {
   if (btn) { btn.disabled = true; btn.textContent = "导出中…"; }
   try {
     const job = SK.job, skill = SK.sel.id;
-    const d = await api("/api/skill/export", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ job, skill }),
-    });
+    const d = CLSMODE
+      ? await api("/api/cls/asset/export", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ cat: "skill", group: job, id: skill }),
+        })
+      : await api("/api/skill/export", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ job, skill }),
+        });
     out.innerHTML = `✅ 已导出 <b>${d.count}</b> 个文件 → <code>${d.dir}</code>`;
   } catch (e) {
     out.innerHTML = `<span class="miss">导出失败：${e.message}</span>`;
@@ -2808,12 +3164,18 @@ async function skExportHits(btn) {
   const out = $("#sk-out") || $("#sk-detail");
   if (btn) { btn.disabled = true; btn.textContent = "导出中…"; }
   try {
-    const d = await api("/api/skill/hits", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ job: SK.job, skill: SK.sel.id }),
-    });
-    out.innerHTML = `✅ 命中层 ${d.seqs.length} 组 / ${d.count} 帧 → <code>${d.dir}</code>` +
-      (d.seqs.length ? `<div class="muted">${d.seqs.join(" / ")}</div>`
+    const d = CLSMODE
+      ? await api("/api/cls/asset/export", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ cat: "skill", group: SK.job, id: SK.sel.id, layer: "target" }),
+        })
+      : await api("/api/skill/hits", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ job: SK.job, skill: SK.sel.id }),
+        });
+    const seqs = d.seqs || [];
+    out.innerHTML = `✅ 命中层 ${seqs.length} 组 / ${d.count} 帧 → <code>${d.dir}</code>` +
+      (seqs.length ? `<div class="muted">${seqs.join(" / ")}</div>`
                      : `<div class="muted">这个技能没有命中/贴怪序列。</div>`);
   } catch (e) {
     out.innerHTML = `<span class="miss">导出失败：${e.message}</span>`;
@@ -2849,7 +3211,7 @@ async function dmgOpen() {
   if (DMG.sets) { dmgRenderList(); return; }
   $("#dmg-list").innerHTML = '<span class="muted" style="padding:10px;display:block">读取数字集列表…</span>';
   try {
-    const d = await api("/api/dmg/sets");
+    const d = await api("/api/dmg/sets?cls=" + (CLSMODE ? 1 : 0));
     DMG.sets = d.items || [];
     dmgRenderList();
     dmgSelect(DMG.sets.find((s) => s.id === "NoRed0") || DMG.sets[0]);
@@ -3032,6 +3394,14 @@ function btOpen() {
 }
 
 async function btRollChar() {
+  if (CLSMODE) {
+    const d = await api("/api/cls/character/random", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    BT.char = d; BT.charSpec = d.spec; BT.charAct = d.action || "stand1"; BT.ci = 0;
+    return;
+  }
   if (!BT.parts) {
     const lists = await Promise.all(BT_CATS.map((c) =>
       api("/api/char/parts?cat=" + c).catch(() => null)));
@@ -3057,6 +3427,33 @@ async function btRollChar() {
 }
 
 async function btRollMob() {
+  if (CLSMODE) {
+    if (!BT.mobs) {
+      const d = await api("/api/cls/assets?cat=mob");
+      BT.mobs = (d.items || []).filter((m) => (m.frames | 0) > 0);
+    }
+    if (!BT.mobs.length) throw new Error("怀旧服怪物素材未转换（先点「转换怀旧服素材」）");
+    const pool = BT.mobs.slice();
+    for (let t = 0; t < 8; t++) {
+      const m = pool[Math.floor(Math.random() * pool.length)];
+      try {
+        const d = await api("/api/cls/asset?cat=mob&group=all&id=" + encodeURIComponent(m.id));
+        const anims = {};
+        for (const f of d.frames || []) (anims[f.anim] ||= []).push(f);
+        for (const k of Object.keys(anims)) anims[k].sort((a, b) => (a.frame || 0) - (b.frame || 0));
+        const first = (d.frames || [])[0];
+        if (!first) continue;
+        BT.mob = { anims, w: first.w, h: first.h };
+        BT.mobName = m.name || m.id;
+        BT.mobIdle = ["stand", "move", "fly"].find((a) => anims[a]) || Object.keys(anims)[0];
+        BT.mobAct = BT.mobIdle; BT.mi = 0;
+        const stageH = ($("#bt-stage") || {}).clientHeight || 430;
+        BT.mobScale = Math.max(0.4, Math.min(2, (stageH * 0.9 - 16) / Math.max(1, first.h)));
+        return;
+      } catch (e) { /* 换一只怪 */ }
+    }
+    throw new Error("怀旧服怪物帧读取失败");
+  }
   if (!BT.mobs) {
     const d = await api("/api/mobs");
     BT.mobs = (d.mobs || []).filter((m) => m.img_ok);
@@ -3098,6 +3495,32 @@ async function btRollMob() {
 }
 
 async function btRollSkill() {
+  if (CLSMODE) {
+    if (!BT.jobs) {
+      const d = await api("/api/cls/assets?cat=skill");
+      BT.jobs = (d.jobs || []).filter((j) => (j.skills | 0) > 0);
+    }
+    for (let t = 0; t < 10 && BT.jobs.length; t++) {
+      const job = BT.jobs[Math.floor(Math.random() * BT.jobs.length)];
+      if (!BT.skl[job.id]) {
+        const d = await api("/api/cls/assets?cat=skill&group=" + encodeURIComponent(job.id));
+        BT.skl[job.id] = d.items || [];
+      }
+      const items = BT.skl[job.id];
+      if (!items.length) continue;
+      const s = items[Math.floor(Math.random() * items.length)];
+      try {
+        const d = await api("/api/cls/asset?cat=skill&group=" + encodeURIComponent(job.id) +
+                            "&id=" + encodeURIComponent(s.id));
+        const seqs = (d.manifest && d.manifest.seqs) || [];
+        if (!seqs.some((q) => q.frames && q.frames.length)) continue;
+        BT.skill = d; BT.skillName = s.name || s.id; BT.skillJob = job.id;
+        return;
+      } catch (e) { /* 换一个技能 */ }
+    }
+    BT.skill = null;
+    return;
+  }
   if (!BT.jobs) {
     const d = await api("/api/skill/jobs");
     BT.jobs = (d.jobs || []).filter((j) => (j.skills | 0) > 0);
@@ -3126,10 +3549,12 @@ async function btRollSkill() {
 
 async function btRollDmg() {
   if (!BT.dmgSets) {
-    const d = await api("/api/dmg/sets");
+    const d = await api("/api/dmg/sets?cls=" + (CLSMODE ? 1 : 0));
     BT.dmgSets = d.items || [];
   }
-  if (!BT.dmgSets.length) throw new Error("伤害数字库没建（工作区里点「转换缺失数据」）");
+  if (!BT.dmgSets.length) throw new Error(
+    CLSMODE ? "怀旧服 Effect/BasicEff 数字集没建（点「转换怀旧服素材」）"
+            : "伤害数字库没建（现代库点「转换缺失数据」）");
   BT.dmgSetId = BT.dmgSets[Math.floor(Math.random() * BT.dmgSets.length)].id;
 }
 
@@ -3158,7 +3583,7 @@ async function btRoll() {
   btStop();
   const gen = BT.gen;
   const st = $("#bt-stage");
-  st.innerHTML = '<span class="muted" style="position:absolute;left:50%;top:50%;transform:translate(-50%,-50%)">抽卡中 …（技能特效首次导出要等几秒）</span>';
+  st.innerHTML = '<span class="muted" style="position:absolute;left:50%;top:50%;transform:translate(-50%,-50%)">抽卡中 …（正在合成完整人物）</span>';
   $("#bt-info").textContent = "";
   const rs = await Promise.allSettled([btRollChar(), btRollMob(), btRollSkill(), btRollDmg()]);
   if (gen !== BT.gen) return;                      // 抽卡途中又点了「换一批」
@@ -3445,7 +3870,7 @@ async function dzMobNames() {
 
 async function dzOpen() {
   if (!DZ.icons) {
-    $("#dz-grid").innerHTML = `<span class="muted">掉落图鉴加载中…（首次要从 12 个 spritesheet 包提图标，约半分钟）</span>`;
+    $("#dz-grid").innerHTML = `<span class="muted">掉落图鉴加载中…</span>`;
     await dzLoad();
   }
   dzRender();
@@ -3454,10 +3879,16 @@ async function dzOpen() {
 async function dzLoad() {
   try {
     let d = await api("/api/cls/icons");
-    if (!d.ready) {                      // 后台构建中：轮询
-      $("#dz-grid").innerHTML =
-        `<span class="muted">${d.stage || "构建中"} … ${d.done || 0}/${d.total || "?"}</span>`;
-      DZ.timer = setTimeout(dzLoad, 2000);
+    if (!d.ready) {
+      if (d.running || d.building) {    // 转换阶段的后台提取：显示进度
+        $("#dz-grid").innerHTML =
+          `<span class="muted">${d.stage || "构建中"} … ${d.done || 0}/${d.total || "?"}</span>`;
+        DZ.timer = setTimeout(dzLoad, 2000);
+      } else {                          // 浏览时不再提取，提示先转换
+        clearTimeout(DZ.timer);
+        $("#dz-grid").innerHTML =
+          `<span class="miss">${d.stage || "图标库未构建，请先点「转换怀旧服素材」"}</span>`;
+      }
       return;
     }
     clearTimeout(DZ.timer);
@@ -3568,36 +3999,83 @@ const CH_DEF = { skin: 0, hair: "00030000", face: "00020000", cap: "", coat: "01
   shield: "", weapon: "" };
 const CH_ACTS = [["stand1", "站立"], ["walk1", "走"], ["stand2", "站立2"], ["walk2", "走2"],
   ["alert", "警戒"], ["jump", "跳"], ["prone", "趴"], ["rope", "爬绳"], ["ladder", "爬梯"]];
-const CH = { spec: { ...CH_DEF }, slot: "hair", parts: {}, data: null, act: "stand1",
-  zoom: 3, timer: 0, gen: 0, seq: 0 };
+const CH = { spec: { ...CH_DEF }, slot: "hair", parts: {}, data: null, sel: null,
+  act: "stand1", zoom: 3, timer: 0, gen: 0, seq: 0 };
 
 function chOpen() {
   $("#cd-out").textContent = "";
-  chPoolLoad();                         // 每次切回来刷新（刚加入/刚补建都能看到）
+  if (!CLSMODE) chPoolLoad();           // 每次切回来刷新（刚加入/刚补建都能看到）
+  if (CLSMODE) {
+    chSlots();
+    if (CH.slot === "__compose__") {
+      if (CH.data && CH.data.spec) { chClassicOutfitList(); chActs(); chPlay(); }
+      else chClassicRandom();
+      return;
+    }
+    if (CH.data && CH.data.frames && !CH.data.spec) { chActs(); chList(); chPlay(); }
+    else { chActs(); chList(); }
+    return;
+  }
   if (CH.data) { chPlay(); return; }   // 已合成过：切回来直接续播，不重复请求
   chSlots(); chActs(); chList(); chRender();
 }
 
 function chSlots() {
+  if (CLSMODE) {
+    const slots = CH_META.filter(([k]) => k !== "gender");
+    $("#cd-slots").innerHTML = slots.map(([k, label]) =>
+      `<button class="mini ${k === CH.slot ? "on" : ""}" data-k="${k}" title="浏览${label}单独部件">${label}</button>`).join("")
+      + `<button class="mini ${CH.slot === "__compose__" ? "on" : ""}" data-k="__compose__"
+          title="随机生成一套完整人物，额外整合预览">✨ 整合预览</button>`
+      + (CH.slot === "__compose__"
+          ? `<button class="mini" id="cd-reroll" title="换一套随机搭配">🔄 刷新整套</button>` : "");
+    $$("#cd-slots button").forEach((b) => b.onclick = () => {
+      if (b.id === "cd-reroll") { chClassicRandom(CH.act); return; }
+      const k = b.dataset.k;
+      CH.slot = k;
+      CH.sel = null;
+      CH.seq++;
+      clearTimeout(CH.timer);
+      chSlots();
+      if (k === "__compose__") {
+        chClassicRandom(CH.act);
+        return;
+      }
+      CH.data = null;
+      chActs();
+      $("#cd-stage").innerHTML = '<span class="muted">左侧选一个部件素材，查看逐帧动画。</span>';
+      chList();
+    });
+    return;
+  }
   $("#cd-slots").innerHTML = CH_META.map(([k, label]) => {
     const v = k === "skin" ? `${CH.spec.skin}` : (CH.spec[k] || "无");
     return `<button class="mini ${k === CH.slot ? "on" : ""}" data-k="${k}"
       title="${label}：${v}">${label}</button>`;
   }).join("");
   $$("#cd-slots button").forEach((b) => b.onclick = () => {
-    CH.slot = b.dataset.k; $("#cd-q").value = ""; chSlots(); chList();
+    CH.slot = b.dataset.k;
+    if (CLSMODE) {
+      CH.data = null; CH.sel = null; CH.seq++;
+      clearTimeout(CH.timer);
+      $("#cd-stage").innerHTML = '<span class="muted">左侧选一个部位素材，查看逐帧动画。</span>';
+    }
+    $("#cd-q").value = ""; chSlots(); chList();
   });
 }
 
 async function chParts(cat) {
   if (CH.parts[cat]) return CH.parts[cat];
-  const d = await api("/api/char/parts?cat=" + encodeURIComponent(cat));
+  const d = await api(CLSMODE
+    ? "/api/cls/assets?cat=character&group=" + encodeURIComponent(cat)
+    : "/api/char/parts?cat=" + encodeURIComponent(cat));
   CH.parts[cat] = d.items || [];
   return CH.parts[cat];
 }
 
 async function chList() {
   const cat = CH.slot;
+  if (CLSMODE && cat === "__compose__") { chClassicOutfitList(); return; }
   const el = $("#cd-list");
   el.innerHTML = '<span class="muted" style="padding:10px;display:block">读取素材列表…</span>';
   let items;
@@ -3611,17 +4089,19 @@ async function chList() {
 }
 
 function chPaintList(items, cat) {
+  const qe = $("#cd-q"); if (qe) qe.hidden = false;
   const q = ($("#cd-q").value || "").trim().toLowerCase();
   const list = q ? items.filter((it) => it.id.includes(q) || (it.name || "").toLowerCase().includes(q))
                  : items;
-  const cur = cat === "skin" ? CH.spec.skin : CH.spec[cat];
+  const cur = CLSMODE ? (CH.sel && CH.sel.group === cat ? CH.sel.id : "")
+                      : (cat === "skin" ? CH.spec.skin : CH.spec[cat]);
   $("#cd-count").textContent = `${list.length} 个`;
-  const none = cat === "skin" ? "" :
+  const none = CLSMODE || cat === "skin" ? "" :
     '<div class="it" data-id=""><span class="noimg"></span><span class="id">—</span><span class="nm">无（不穿）</span></div>';
   const rows = list.slice(0, 1500).map((it) => {
     const on = cat === "skin" ? it.skin === cur : it.id === cur;
-    const icon = cat === "skin" ? '<span class="noimg"></span>'
-      : `<img loading="lazy" src="/api/char/icon/${cat}/${it.id}" alt=""
+    const icon = cat === "skin" && !CLSMODE ? '<span class="noimg"></span>'
+      : `<img loading="lazy" src="${CLSMODE ? (it.icon_url || "") : `/api/char/icon/${cat}/${it.id}`}" alt=""
               onerror="this.style.visibility='hidden'">`;
     return `<div class="it ${on ? "on" : ""}" data-id="${it.id}" data-skin="${it.skin ?? ""}">
       ${icon}<span class="id">${it.id}</span><span class="nm">${it.name || ""}</span></div>`;
@@ -3630,6 +4110,15 @@ function chPaintList(items, cat) {
   el.innerHTML = none + rows;
   el.querySelectorAll(".it").forEach((row) => {
     row.onclick = () => {
+      const picked = list.find((it) => it.id === row.dataset.id &&
+                                      String(it.skin ?? "") === String(row.dataset.skin || ""));
+      if (CLSMODE) {
+        if (!picked) return;
+        CH.sel = picked;
+        el.querySelectorAll(".it").forEach((x) => x.classList.toggle("on", x === row));
+        chClassicPart(picked);
+        return;
+      }
       if (cat === "skin") {
         CH.spec.skin = row.dataset.skin === "" ? 0 : +row.dataset.skin;
       } else {
@@ -3643,7 +4132,82 @@ function chPaintList(items, cat) {
   });
 }
 
+function chClassicOutfitList() {
+  const items = (CH.data && CH.data.items) || {};
+  const labels = Object.fromEntries(CH_META);
+  const order = ["skin", "hair", "face", "gender", "cap", "coat", "pants",
+    "longcoat", "shoes", "glove", "cape", "shield", "weapon"];
+  $("#cd-q").hidden = true;
+  const rows = order.filter((k) => k === "gender" || items[k]).map((k) => {
+    if (k === "gender")
+      return `<div class="it"><span class="id">性别</span><span class="nm">${esc(CH.data.gender_label || "")}</span></div>`;
+    const it = items[k];
+    return `<div class="it"><span class="id">${esc(labels[k] || k)}</span>`
+      + `<span class="nm">${esc(it.name || "")}</span><span class="id">${esc(it.id)}</span></div>`;
+  }).join("");
+  $("#cd-count").textContent = `${Math.max(0, rows ? order.filter((k) => k === "gender" || items[k]).length - 1 : 0)} 件`;
+  $("#cd-list").innerHTML = rows || '<span class="muted" style="padding:10px;display:block">还没有搭配</span>';
+}
+
+async function chClassicRandom(action = "") {
+  const seq = ++CH.seq;
+  CH.data = null;
+  CH.sel = null;
+  CH.slot = "__compose__";
+  chSlots();
+  clearTimeout(CH.timer);
+  $("#cd-stage").innerHTML = '<span class="muted">正在随机搭配并合成完整人物…</span>';
+  $("#cd-sum").textContent = "怀旧服 · 随机整套";
+  $("#cd-look").textContent = "";
+  try {
+    const d = await api("/api/cls/character/random", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action }),
+    });
+    if (seq !== CH.seq) return;
+    CH.data = d;
+    CH.act = d.action || (d.actions && d.actions[0]) || "stand1";
+    $("#cd-sum").textContent = `怀旧服 · ${CH.act} · ${d.count || 0} 帧`;
+    $("#cd-look").textContent = `${d.gender_label || ""} · ${d.items?.hair?.name || ""} · ${d.items?.weapon?.name || ""}`;
+    chClassicOutfitList();
+    chSlots();
+    chActs(); chPlay();
+  } catch (e) {
+    if (seq === CH.seq)
+      $("#cd-stage").innerHTML = `<span class="miss">随机人物失败：${esc(e.message)}</span>`;
+  }
+}
+
+async function chClassicPart(it) {
+  const seq = ++CH.seq;
+  $("#cd-stage").innerHTML = '<span class="muted">读取怀旧服部件帧…</span>';
+  try {
+    const d = await api("/api/cls/asset?cat=character&group=" +
+      encodeURIComponent(it.group || CH.slot) + "&id=" + encodeURIComponent(it.id));
+    if (seq !== CH.seq) return;
+    CH.data = d;
+    CH.act = (d.actions || []).includes("stand1") ? "stand1"
+           : ((d.actions || []).includes("default") ? "default" : (d.actions || [])[0] || "");
+    $("#cd-sum").textContent = `${it.group || CH.slot} · ${it.id} · ${d.count || 0} 帧`;
+    $("#cd-look").textContent = it.name || "（无名部件）";
+    chActs(); chPlay();
+  } catch (e) {
+    if (seq === CH.seq) $("#cd-stage").innerHTML = `<span class="miss">读取失败：${esc(e.message)}</span>`;
+  }
+}
+
 function chActs() {
+  if (CLSMODE) {
+    const acts = (CH.data && CH.data.actions) || [];
+    if (!acts.length) { $("#cd-acts").innerHTML = ""; return; }
+    if (!acts.includes(CH.act)) CH.act = acts[0];
+    $("#cd-acts").innerHTML = '<span class="muted">动作</span>' + acts.slice(0, 80).map((a) =>
+      `<button class="flt ${a === CH.act ? "on" : ""}" data-a="${esc(a)}">${esc(a)}</button>`).join("");
+    $$("#cd-acts .flt").forEach((b) => b.onclick = () => {
+      CH.act = b.dataset.a; chActs(); chPlay();
+    });
+    return;
+  }
   $("#cd-acts").innerHTML = '<span class="muted">动作</span>' +
     CH_ACTS.map(([k, label]) =>
       `<button class="flt ${k === CH.act ? "on" : ""}" data-a="${k}">${label}</button>`).join("");
@@ -3677,6 +4241,47 @@ async function chRender() {
 function chPlay() {
   clearTimeout(CH.timer);
   const st = $("#cd-stage");
+  if (CLSMODE) {
+    const frames = ((CH.data && CH.data.frames) || [])
+      .filter((f) => (f.anim || f.action) === CH.act);
+    if (!frames.length) {
+      st.style.width = st.style.height = "auto";
+      st.innerHTML = '<span class="muted">这个动作没有帧</span>';
+      return;
+    }
+    const box = mdAnimBox(frames), Z = CH.zoom;
+    const frameGroups = mdFrameGroups(frames);
+    st.style.width = box.W * Z + "px";
+    st.style.height = box.H * Z + "px";
+    st.innerHTML = "";
+    const maxLayers = Math.max(...frameGroups.map((layers) => layers.length));
+    const imgs = Array.from({ length: maxLayers }, () => {
+      const img = document.createElement("img");
+      st.append(img);
+      return img;
+    });
+    const gen = ++CH.gen;
+    let i = 0;
+    const step = () => {
+      if (gen !== CH.gen) return;
+      const layers = frameGroups[i % frameGroups.length];
+      imgs.forEach((img, li) => {
+        const f = layers[li];
+        img.hidden = !f;
+        if (!f) return;
+        img.src = f.url;
+        img.style.left = (-f.ox - box.minx) * Z + "px";
+        img.style.top = (-f.oy - box.miny) * Z + "px";
+        img.style.width = f.w * Z + "px";
+        img.style.height = f.h * Z + "px";
+      });
+      i++;
+      const delay = layers[0].delay;
+      CH.timer = setTimeout(step, Math.max(40, delay || 120));
+    };
+    step();
+    return;
+  }
   const frames = ((CH.data && CH.data.frames) || []).filter((f) => f.action === CH.act);
   if (!frames.length) {
     st.style.width = st.style.height = "auto";
@@ -3705,10 +4310,26 @@ async function chExport(btn) {
   btn.disabled = true;
   btn.textContent = "导出中…";
   try {
-    const d = await api("/api/char/export", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ...CH.spec, actions: CH_ACTS.map(([k]) => k) }),
-    });
+    const d = CLSMODE
+      ? await (async () => {
+          if (CH.data && CH.data.spec)
+            return api("/api/cls/character/export", {
+              method: "POST", headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ spec: CH.data.spec, action: CH.act }),
+            });
+          if (CH.sel && CH.sel.id)
+            return api("/api/cls/asset/export", {
+              method: "POST", headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                cat: "character", group: CH.sel.group || CH.slot, id: CH.sel.id,
+              }),
+            });
+          throw new Error("先选一个部件或随机生成一套完整人物");
+        })()
+      : await api("/api/char/export", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ...CH.spec, actions: CH_ACTS.map(([k]) => k) }),
+        });
     $("#cd-out").innerHTML = `✅ 已导出 <b>${d.count}</b> 帧 → <code>${d.dir}</code>`;
   } catch (e) {
     $("#cd-out").innerHTML = `<span class="miss">导出失败：${e.message}</span>`;
@@ -3771,37 +4392,28 @@ $("#cd-pp-add").onclick = async (e) => {
   }
 };
 
-async function mobIcon(kindId) {
-  if (!MOBICON[kindId]) {
-    try { MOBICON[kindId] = await api(`/api/mob/icon/${kindId}`); }
-    catch (e) { MOBICON[kindId] = null; }   // 没图的怪不给贴
+async function mobIcon(kindId, cls = false) {
+  const key = `${kindId}:${cls ? 1 : 0}`;
+  if (!(key in MOBICON)) {
+    try {
+      if (cls) {
+        const d = await api("/api/cls/asset?cat=mob&group=all&id="
+                            + encodeURIComponent(kindId));
+        const anims = {};
+        for (const fr of d.frames || []) (anims[fr.anim] ||= []).push(fr);
+        const first = (d.frames || [])[0];
+        MOBICON[key] = first ? { ...first, anims } : null;
+      } else {
+        MOBICON[key] = await api(`/api/mob/icon/${kindId}`);
+      }
+    } catch (e) {
+      MOBICON[key] = null;   // 没图的怪不给贴
+    }
   }
-  return MOBICON[kindId];
+  return MOBICON[key] || null;
 }
 
 let NPCICON = {};
-let LOADPROG = { total: 0, done: 0 };
-
-function showLoad(label, total = LOADPROG.total) {
-  LOADPROG = { total, done: 0 };
-  const mask = $("#loadmask");
-  if (!mask) return;
-  mask.hidden = false;
-  $("#loadtxt").textContent = label;
-  $("#loadbar-fill").style.width = "0%";
-}
-
-function stepLoad(label = "加载 NPC 立绘") {
-  LOADPROG.done++;
-  const pct = LOADPROG.total ? Math.round(LOADPROG.done * 100 / LOADPROG.total) : 100;
-  $("#loadtxt").textContent = `${label} ${LOADPROG.done}/${LOADPROG.total}`;
-  $("#loadbar-fill").style.width = `${pct}%`;
-}
-
-function hideLoad() {
-  const mask = $("#loadmask");
-  if (mask) mask.hidden = true;
-}
 
 async function npcIcon(kindId, cls = false) {
   const key = `${kindId}:${cls ? 1 : 0}`;
@@ -3829,6 +4441,10 @@ async function dropsTable() {
 let PLR = null;
 async function playersData() {
   if (PLR) return PLR;
+  if (!CN_READY) {
+    PLR = [];
+    return PLR;
+  }
   try { PLR = (await api("/api/char/players")).players || []; }
   catch (e) { PLR = []; }
   return PLR;
@@ -3920,12 +4536,9 @@ async function lifeOverlayHTML() {
   if (npcOn) {
     const npcs = (mapData.npc_points || []).filter(inView);
     const npcIcons = {};
-    if (npcs.length) showLoad("加载 NPC 立绘", npcs.length);
     for (const n of npcs) {
       npcIcons[n.id] = await npcIcon(n.id, !!mapRef.cls);
-      stepLoad();
     }
-    hideLoad();
     html += npcs.map((n) => {
       const { l, t } = pct(n);
       const ic = npcIcons[n.id];
@@ -3950,7 +4563,9 @@ async function lifeOverlayHTML() {
     // ±8% 兜底）里取随机 x，y 用 foothold 段线性插值贴地（保证不悬空）；
     // 与导出合成（_composite_mobs）同款规则
     const icons = {};
-    await Promise.all(kinds.map(async (k) => { icons[k.id] = await mobIcon(k.id); }));
+    await Promise.all(kinds.map(async (k) => {
+      icons[k.id] = await mobIcon(k.id, !!mapRef.cls);
+    }));
     const usable = kinds.filter((k) => icons[k.id]);
     if (usable.length) {
       const den = Math.max(1, Math.min(10, OPTS.density | 0));
@@ -4109,14 +4724,16 @@ async function lifeOverlayHTML() {
 
 async function renderLifeDots() {
   const gen = ++OVERLAY_GEN;
-  showLoad("渲染中");
-  const html = await lifeOverlayHTML();   // 内部有 3 个 await（怪图标 / 玩家 / 掉落表）
-  if (gen !== OVERLAY_GEN) return;        // 期间又换图或重画了：丢掉这份过期结果
-  const box = $("#lifedots");
-  if (box) box.innerHTML = html;
-  const mz = $("#mz-dots");
-  if (mz) mz.innerHTML = html;
-  hideLoad();
+  try {
+    const html = await lifeOverlayHTML();   // 叠加层异步补齐，不阻塞已经出来的底图
+    if (gen !== OVERLAY_GEN) return;        // 期间又换图或重画了：丢掉这份过期结果
+    const box = $("#lifedots");
+    if (box) box.innerHTML = html;
+    const mz = $("#mz-dots");
+    if (mz) mz.innerHTML = html;
+  } catch (e) {
+    if (gen === OVERLAY_GEN) console.warn("地图叠加层渲染失败", e);
+  }
 }
 
 /* 地图放大查看器：点预览图打开，圆点/怪物叠加层按百分比定位，任意缩放都对准 */
@@ -4413,12 +5030,6 @@ async function _mapLoad(id, preview, cls) {
           <div id="vpframe"><span class="vp-tag">游戏窗口 1366×768 · 拖动画布</span>
             ${d.minimap ? mmHudHTML(d) : ""}
           </div>
-          <div class="loadmask" id="loadmask" hidden>
-            <div class="loadbox">
-              <div class="loadbar"><i id="loadbar-fill"></i></div>
-              <div class="loadtxt" id="loadtxt">渲染中…</div>
-            </div>
-          </div>
         </div>
       </div>
       <div id="export-out" style="margin-top:6px"></div>`;
@@ -4445,7 +5056,7 @@ async function _mapLoad(id, preview, cls) {
       dp.innerHTML = '<span class="muted">加载立绘中…</span>';
       const kinds2 = (mapData.life_kinds || []).filter((k) => k && k.id);
       const cards = await Promise.all(kinds2.map(async (k) => {
-        const ic = await mobIcon(k.id);
+        const ic = await mobIcon(k.id, !!mapRef.cls);
         const tier = k.tier === "big" ? '<span class="tier big">大BOSS</span>'
                    : k.tier === "boss" ? '<span class="tier boss">BOSS</span>' : "";
         const lv = k.lv ? ` <span class="tier" style="background:#1c2a3a;color:#7fb4e8" title="怪物等级（服务端数值）">Lv.${k.lv}</span>` : "";
@@ -4660,7 +5271,10 @@ $("#wz-table").addEventListener("click", (e) => {
   try {
     const p = await api("/api/progress");
     if (p.convert.running || p.minimap.running || p.auto.running
-        || (p.cls && p.cls.running) || (p.clsmap && p.clsmap.running)) startProgress();
+        || (p.cls && p.cls.running) || (p.clsmap && p.clsmap.running)
+        || (p.assets && p.assets.running) || (p.icons && p.icons.running)
+        || (p.frames && p.frames.running)
+        || (p.assetx && p.assetx.running)) startProgress();
   } catch (e) { /* 服务还没起来，忽略 */ }
 })();
 $("#q").oninput = renderList;
@@ -4695,8 +5309,8 @@ async function petOpen() {
   const out = $("#pet-out");
   out.innerHTML = '<span class="muted">读取宠物列表…</span>';
   try {
-    const d = await api("/api/pets");
-    PET.rows = d.pets || [];
+    const d = await api(CLSMODE ? "/api/cls/assets?cat=pet" : "/api/pets");
+    PET.rows = CLSMODE ? (d.items || []) : (d.pets || []);
     PET.loaded = true;
     out.textContent = "";
     petRender();
@@ -4764,7 +5378,10 @@ async function petDetail(p) {
     <div class="pill">${p.frames} 帧</div>
     <div style="margin-top:12px" class="muted">读取已导出的动画帧…</div>`;
   try {
-    const d = await api(`/api/pet/frames/${encodeURIComponent(p.id)}`);
+    const d = CLSMODE
+      ? await api(`/api/cls/asset?cat=pet&group=${encodeURIComponent(p.group || "all")}` +
+                  `&id=${encodeURIComponent(p.id)}`)
+      : await api(`/api/pet/frames/${encodeURIComponent(p.id)}`);
     if (gen !== PET.gen || PET.sel !== p) return;
     PET.data = d;
     petRenderPreview(det, p, d);
@@ -4812,7 +5429,9 @@ function petRenderPreview(det, pet, data) {
       <span class="pill"><b>${data.count || frames.length}</b> 帧</span>
       <span class="pill"><b>${groups.size}</b> 个动作</span>
     </div>
-    <div class="muted" style="margin-bottom:8px">预览直接读取 <code>.exports/pets/</code> 中已导出的 PNG。点击动作切换动画。</div>
+    <div class="muted" style="margin-bottom:8px">${CLSMODE
+      ? "预览直接读取怀旧服资源包，无需先导出 PNG；点「导出选中」可落盘。"
+      : "预览直接读取 <code>.exports/pets/</code> 中已导出的 PNG。点击动作切换动画。"}</div>
     <div class="zoombar"><span class="muted">缩放：</span>
       ${zooms.map((z) => `<button class="zb${z === zoom ? " on" : ""}" data-z="${z}">${z}x</button>`).join("")}
       <span class="muted">像素保持原始比例</span></div>
@@ -4898,18 +5517,55 @@ function petPlay(key, frames, stage, zoom, onFrame) {
 }
 
 
+async function clsExportAll(cat, group, out) {
+  const d = await api("/api/cls/assets/export", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ cat, group: group || "" }),
+  });
+  startProgress();
+  return await new Promise((resolve, reject) => {
+    const timer = setInterval(async () => {
+      let p;
+      try { p = await api("/api/progress"); } catch (e) { return; }
+      const j = p.assetx || {};
+      if (j.running) {
+        if (out) out.innerHTML = `<span class="muted">${esc(j.stage || "导出中")} · ${j.done}/${j.total || "…"}</span>`;
+        return;
+      }
+      clearInterval(timer);
+      if (j.error) reject(new Error(j.error));
+      else resolve(j.result || d);
+    }, 1000);
+  });
+}
+
 async function petExport(btn, only) {
   const out = $("#pet-out");
   const old = btn.textContent;
   btn.disabled = true;
   btn.textContent = only ? "导出中…" : "全库导出中…";
-  out.innerHTML = '<span class="muted">正在导出，约 12 万张 PNG，请稍候…</span>';
+  out.innerHTML = CLSMODE
+    ? '<span class="muted">正在从怀旧服资源包导出逐帧 PNG，请稍候…</span>'
+    : '<span class="muted">正在导出，约 12 万张 PNG，请稍候…</span>';
   try {
-    const d = await api("/api/pet/export", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(only ? { only } : {}),
-    });
-    out.innerHTML = `✅ 已导出 <b>${d.count}</b> 张图 → <code>${esc(d.dir)}</code>`;
+    if (CLSMODE) {
+      if (only) {
+        const d = await api("/api/cls/asset/export", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ cat: "pet", group: PET.sel?.group || "all", id: only }),
+        });
+        out.innerHTML = `✅ 已导出 <b>${d.count}</b> 张图 → <code>${esc(d.dir)}</code>`;
+      } else {
+        const r = await clsExportAll("pet", "", out);
+        out.innerHTML = `✅ 已导出 <b>${r.count || 0}</b> 张图 → <code>${esc(r.dir || ".exports/")}</code>`;
+      }
+    } else {
+      const d = await api("/api/pet/export", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(only ? { only } : {}),
+      });
+      out.innerHTML = `✅ 已导出 <b>${d.count}</b> 张图 → <code>${esc(d.dir)}</code>`;
+    }
     if (PET.sel && (!only || PET.sel.id === only)) petDetail(PET.sel);
   } catch (e) {
     out.innerHTML = `<span class="miss">导出失败：${esc(e.message)}</span>`;
@@ -4984,17 +5640,24 @@ function setSkFilt(f) {
 }
 /* 技能面板的「怀旧服」筛选（技能栏也是 .md-bar，按容器限定只接自己的 chip） */
 $("#skdex .md-bar").onclick = (e) => {
+  const scope = e.target.closest(".sk-scope");
+  if (scope) { setSkFrameMode(scope.dataset.v); return; }
   const b = e.target.closest(".sk-flt");
   if (!b) return;
   SK.user = true;                       // 用户手动选过：之后打开面板不再强制套
   setSkFilt(b.dataset.f);
 };
-window.addEventListener("resize", () => { if ($("#mm-hud")) mmHudPlace(); fitGameView(); });
+window.addEventListener("resize", () => {
+  if ($("#mm-hud")) mmHudPlace();
+  fitGameView();
+  if (YL.tab === "preview") ylView();
+});
 
 /* ---------------- YOLO 训练集导出 ---------------- */
 let YLTIMER = 0;
-const YL = { scope: "mob", win: [], pp: [], viewKey: null, viewImg: null, seed: "",
-             sel: -1, vr: null, iw: 0, ih: 0, mapid: "", loading: false };
+const YL = { scope: "mob", tab: "map", win: [], pp: [], viewKey: null, viewImg: null, seed: "",
+             sel: -1, vr: null, iw: 0, ih: 0, mapid: "", loading: false,
+             hitKey: null, hits: [] };
 // pp[i] = 第 i 个窗口的玩家站位（预览图坐标，VR 钳边时≠窗口中心）；comp = 合成图（mobs+drops+玩家）
 // 范围/类别选择行已删（用户 2026-11-16：左侧已有地图搜索）——
 // scope 固定起步「全部有怪」(mob)，左侧点选某张图时 yoloPickMap 自动切「当前地图」(cur)；
@@ -5030,20 +5693,6 @@ function ylSizeWH() {
   return [w || 1366, h || 768];
 }
 
-function ylCfgSum() {
-  const n = yoloAllMobMaps().length;
-  const cls = [["mob", "怪"], ["boss", "BOSS"], ["drop", "掉落"], ["player", "玩家"]]
-    .filter(([k]) => YLCFG[k]).map(([, v]) => v);
-  $("#yl-cfgsum").textContent =
-    `▶ 一键导出 ${n ? n + " 张图" : "全部有怪地图"}（训练集 ${YLCFG.lay} 套布局 + 独立验证集 1 套）`
-    + ` · 每布局 ${YLCFG.maxv || "不限"} 窗 · ${YLCFG.size}`
-    + ` · ${YLCFG.workers} 线程并发 · 验证集 ${YLCFG.valv || "不限"} 窗/布局`
-    + ` · 类别：${cls.join(" / ") || "无"} · 训练集全进 train`
-    + (YLCFG.zip ? " · 边导出边打包 ZIP" : "")
-    + (YLCFG.awake ? " · 防休眠" : "")
-    + (YLCFG.skillhit ? " · 命中特效（低阶技能优先）" : "");
-}
-
 function ylCfgSave() {
   const prevSize = YLCFG.size;
   YLCFG.lay = Math.max(1, Math.min(8, parseInt($("#yl-cfg-lay").value, 10) || 2));
@@ -5060,7 +5709,6 @@ function ylCfgSave() {
   $("#yl-cfg-valv").value = YLCFG.valv;
   $("#yl-cfg-workers").value = YLCFG.workers;
   try { localStorage.setItem(YLCFG_KEY, JSON.stringify(YLCFG)); } catch (e) {}
-  ylCfgSum();
   ylRender();
   // 分辨率变了 → 已采样的窗口尺寸全作废，重新按新尺寸采一遍（右侧预览随之变）
   if (prevSize !== YLCFG.size && !$("#yl-man").hidden && mapRef && !YL.loading)
@@ -5089,7 +5737,6 @@ function ylCfgLoad() {
     $("#yl-cfg-" + k).checked = YLCFG[k];
   $("#yl-cfg-zip").checked = YLCFG.zip;
   $("#yl-cfg-awake").checked = YLCFG.awake;
-  ylCfgSum();
 }
 
 function yoloOpen() {
@@ -5099,11 +5746,29 @@ function yoloOpen() {
   const canEdit = YL.scope === "cur";
   $("#yl-man").hidden = !canEdit;
   if (canEdit) {
+    ylSetTab(YL.tab);
     const ready = mapRef && mapData && mapData.overlay;
     const id = ready ? String(mapRef.id) : "";
     if (id && (YL.mapid !== id || !YL.win.length) && !YL.loading) yoloResample();
     else if (id) ylRender();
   }
+}
+
+function ylSetTab(tab) {
+  tab = tab === "preview" ? "preview" : "map";
+  YL.tab = tab;
+  $$("#yl-tabs .yl-tab").forEach((b) => {
+    const on = b.dataset.tab === tab;
+    b.classList.toggle("on", on);
+    b.setAttribute("aria-selected", on ? "true" : "false");
+  });
+  $("#yl-pane-map").hidden = tab !== "map";
+  $("#yl-pane-preview").hidden = tab !== "preview";
+  $("#yl-hitinfo").hidden = tab !== "preview";
+  $("#yl-man-title").textContent = tab === "preview"
+    ? "导出预览（换一批会随机切换窗口并重抽内容）"
+    : "相机窗口（点红点选中，每格导一张）";
+  if (tab === "preview") requestAnimationFrame(ylView);
 }
 
 /* 本页地图选择器：和地图页 renderList 完全同款（搜索 + 计数行 + 列表行带名字/Lv），
@@ -5132,7 +5797,6 @@ function ylMapList() {
   $("#yl-count").textContent =
     (CLSMODE ? "怀旧服 " : "") + `${items.length} 张`
     + (noLife && items.length ? " · 刷怪数据未加载 —— 重启服务后刷新页面" : "");
-  ylCfgSum();                                  // 右侧「导出 N 张 · 参数」摘要跟着列表刷新
   const top = items.slice(0, 400);
   const cur = mapRef ? String(mapRef.id) : "";
   box.innerHTML = top.map((m) => CLSMODE
@@ -5205,11 +5869,6 @@ function ylRender() {
   $("#yl-wins").textContent =
     YL.win.length ? `${YL.win.length} 窗 × ${lay} 布局 = ${YL.win.length * lay} 张` : "没有窗口：🎲 自动采样 或 点图添加";
   let html = "";
-  if (YL.vr) {
-    const [vl, vt, vr, vb] = YL.vr;
-    html += `<div class="yl-vr" style="left:${vl / W * 100}%;top:${vt / H * 100}%;`
-          + `width:${(vr - vl) / W * 100}%;height:${(vb - vt) / H * 100}%"></div>`;
-  }
   YL.win.forEach((w, i) => {
     // 每个窗口一个红点：采样窗口踩在人物站位上，手动窗口在中心；点它选中
     const pp = YL.pp[i];
@@ -5225,9 +5884,69 @@ function ylRender() {
   });
   const w = YL.win[YL.sel];
   const pp = w && YL.pp[YL.sel];
+  $("#yl-tab-preview").textContent = w ? `导出预览 · #${YL.sel + 1}` : "导出预览";
   $("#yl-wininfo").textContent =
     w ? `选中 #${YL.sel + 1}：左上 (${w[0]}, ${w[1]}) · ${pp ? `人物站位 (${pp[0]}, ${pp[1]})` : "手动窗口（无站位点）"} · ${w[2]}×${w[3]}` : "（没选中窗口）";
   ylView();
+}
+
+function ylPaintHitInfo(hits, state = "") {
+  const el = $("#yl-hitinfo");
+  if (!el) return;
+  if (!YLCFG.skillhit) {
+    el.innerHTML = '<span class="muted">命中特效：已关闭</span>';
+    el.title = "在右上角 ⚙ 设置中开启「怪物命中特效」";
+    return;
+  }
+  if (state === "loading") {
+    el.innerHTML = '<span class="muted">正在读取当前窗口使用的命中技能…</span>';
+    el.title = "";
+    return;
+  }
+  if (state === "error") {
+    el.innerHTML = '<span class="miss">命中技能读取失败</span>';
+    el.title = "";
+    return;
+  }
+  const rows = hits || [];
+  if (!rows.length) {
+    el.innerHTML = '<span class="muted">命中特效：当前窗口内没有命中怪物</span>';
+    el.title = "";
+    return;
+  }
+  const label = (h) => {
+    const job = skJobLabel(h.job || "");
+    const lv = SK_JOB_LEVEL[String(h.job || "")];
+    return `${job}${lv ? " " + lv : ""} · ${h.name || h.id || "未知技能"}`
+      + (h.count > 1 ? ` ×${h.count}` : "");
+  };
+  const shown = rows.slice(0, 3).map((h) => esc(label(h))).join("　");
+  const more = rows.length > 3 ? `　等 ${rows.length} 个技能` : "";
+  el.innerHTML = `<span class="muted">当前命中特效</span>　${shown}${more}`;
+  el.title = rows.map((h) => `${label(h)}（技能 ${h.id || "?"}，命中 ${h.count || 0} 次）`).join("\n");
+}
+
+function ylFetchHitInfo(key, w, hit) {
+  if (!YLCFG.skillhit) {
+    ylPaintHitInfo([]);
+    return;
+  }
+  if (YL.hitKey === key) {
+    ylPaintHitInfo(YL.hits);
+    return;
+  }
+  ylPaintHitInfo([], "loading");
+  const q = `/api/yolo/composite-info?id=${YL.mapid}&cls=${YL.cls ? 1 : 0}`
+    + `&seed=${YL.seed}:${YL.sel}&hit=${hit}`
+    + `&l=${w[0]}&t=${w[1]}&w=${w[2]}&h=${w[3]}`;
+  api(q).then((d) => {
+    if (YL.viewKey !== key) return;
+    YL.hitKey = key;
+    YL.hits = d.hits || [];
+    ylPaintHitInfo(YL.hits);
+  }).catch(() => {
+    if (YL.viewKey === key) ylPaintHitInfo([], "error");
+  });
 }
 
 /* 选中窗口的实时画面：每个红点一套独立随机的怪/掉落/玩家（seed = 全局批次 + 窗口
@@ -5235,25 +5954,38 @@ function ylRender() {
    拖动中不请求（画面跟不上），松手才合成 */
 function ylView() {
   const box = $("#yl-view"), w = YL.win[YL.sel];
-  if (!w || !YL.iw) { box.hidden = true; return; }
+  if (YL.tab !== "preview" || $("#yl-pane-preview").hidden) return;
+  const empty = $("#yl-view-empty");
+  if (!w || !YL.iw) {
+    box.hidden = true;
+    empty.hidden = false;
+    ylPaintHitInfo([]);
+    return;
+  }
   box.hidden = false;
-  const s = Math.min(396 / w[2], 300 / w[3]);
+  empty.hidden = true;
+  const stage = $("#yl-preview-stage");
+  const s = Math.min((stage.clientWidth - 2) / w[2], (stage.clientHeight - 2) / w[3]);
   box.style.width = Math.round(w[2] * s) + "px";
   box.style.height = Math.round(w[3] * s) + "px";
   box.style.backgroundImage = `url("${$("#yl-mapimg").src}")`;
   box.style.backgroundSize = `${YL.iw * s}px ${YL.ih * s}px`;
   box.style.backgroundPosition = `${-w[0] * s}px ${-w[1] * s}px`;
+  const hit = YLCFG.skillhit ? 1 : 0;
+  const key = `${YL.mapid}:${YL.seed}:${YL.sel}:${w[0]}:${w[1]}:${w[2]}:${w[3]}:${hit}`;
+  if (!YLCFG.skillhit) ylPaintHitInfo([]);
   if (YL.dragging) return;
-  const key = `${YL.mapid}:${YL.seed}:${YL.sel}:${w[0]}:${w[1]}:${w[2]}:${w[3]}`;
   if (key === YL.viewKey && YL.viewImg) {      // 已合成过：直接复用
     box.style.backgroundImage = `url("${YL.viewImg.src}")`;
     box.style.backgroundSize = "100% 100%";
     box.style.backgroundPosition = "0 0";
+    ylFetchHitInfo(key, w, hit);
     return;
   }
   clearTimeout(YL.viewTimer);
   const myKey = key, sel = YL.sel;
   YL.viewTimer = setTimeout(() => {
+    if (YL.viewKey !== myKey && YLCFG.skillhit) ylPaintHitInfo([], "loading");
     const img = new Image();
     img.onload = () => {
       if (YL.viewKey !== myKey) return;        // 已经切到别的点了
@@ -5261,19 +5993,26 @@ function ylView() {
       box.style.backgroundImage = `url("${img.src}")`;
       box.style.backgroundSize = "100% 100%";
       box.style.backgroundPosition = "0 0";
+      ylFetchHitInfo(myKey, w, hit);
     };
     YL.viewKey = myKey;
     img.src = `/api/yolo/composite?id=${YL.mapid}&cls=${YL.cls ? 1 : 0}`
-            + `&seed=${YL.seed}:${sel}&l=${w[0]}&t=${w[1]}&w=${w[2]}&h=${w[3]}`;
+            + `&seed=${YL.seed}:${sel}&hit=${hit}`
+            + `&l=${w[0]}&t=${w[1]}&w=${w[2]}&h=${w[3]}`;
   }, 120);
 }
 
-/* 换一批：换全局随机批次 —— 所有红点的怪/掉落/玩家布局全部重抽（点谁谁刷新） */
+/* 换一批：随机切换相机窗口，同时换全局随机批次重抽怪/掉落/玩家。 */
 function ylCompositeLoad() {
   if (!mapRef) return;
   YL.seed = Math.random().toString(36).slice(2, 10);
   YL.viewKey = null; YL.viewImg = null;
-  ylView();
+  YL.hitKey = null; YL.hits = [];
+  if (YL.win.length > 1) {
+    const step = 1 + Math.floor(Math.random() * (YL.win.length - 1));
+    YL.sel = (YL.sel + step) % YL.win.length;
+  }
+  ylRender();
 }
 
 function ylDotDown(e) {
@@ -5324,6 +6063,10 @@ $("#yl-mapimg").addEventListener("mousedown", (e) => {
 
 $("#yl-resamp").onclick = yoloResample;
 $("#yl-reroll").onclick = ylCompositeLoad;   // 🎲 换一批：新 seed 重合成怪/掉落/玩家
+$("#yl-tabs").onclick = (e) => {
+  const b = e.target.closest(".yl-tab");
+  if (b) ylSetTab(b.dataset.tab);
+};
 $("#yl-q").oninput = ylMapList;
 $("#yl-addwin").onclick = () => {
   if (!YL.iw) return;
