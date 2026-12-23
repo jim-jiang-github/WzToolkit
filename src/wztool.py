@@ -9434,7 +9434,130 @@ def cmd_map_minimap(a) -> int:
 # 地形(foothold) / 绳梯 / 传送门 / NPC 标注。大图合成真实 NPC 立绘与传送门素材，
 # 小地图复用客户端 HUD 标记，坐标与预览小地图同源；所有几何同时给 3 套坐标（世界 / 整图像素 /
 # 小地图像素）并写明换算公式，避免下游各自猜坐标系。
-PATHDATA_VER = 9
+PATHDATA_VER = 10
+
+
+def _map_down_jump_analysis(mj: dict, step: float = 20.0) -> dict:
+    """按客户端 FootholdTree 规则计算每段平台的可下跳区间。
+
+    规则来源：mxd_client_source/repo/Gameplay/Physics/FootholdTree.cpp::update_fh
+    与 server/pve/src/server/maps/FieldLimit.java::CANNOTJUMPDOWN。
+    """
+    fhs = [f for f in (mj.get("foothold") or []) if isinstance(f, dict)]
+    info = mj.get("info") or {}
+    field_limit = int(info.get("fieldLimit") or 0)
+    map_forbidden = bool(field_limit & 0x20000)
+    floors: list[dict] = []
+    bottom = -30000.0
+    for f in fhs:
+        try:
+            x1, y1 = float(f["x1"]), float(f["y1"])
+            x2, y2 = float(f["x2"]), float(f["y2"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        bottom = max(bottom, y1, y2)
+        if abs(x2 - x1) < 1e-6:
+            continue                       # 墙段不进入水平索引，也不能当下方落脚点
+        floors.append({
+            "id": int(f.get("id") or 0), "layer": f.get("layer"),
+            "x1": x1, "y1": y1, "x2": x2, "y2": y2,
+            "lo": min(x1, x2), "hi": max(x1, x2),
+            "forbid": int(f.get("forbidFallDown") or 0),
+        })
+    bottom += 100.0                        # FootholdTree::borders.second = botb + 100
+
+    def ground_at(fh: dict, x: float) -> float:
+        if abs(fh["y2"] - fh["y1"]) < 1e-6:
+            return fh["y1"]
+        return fh["y1"] + (fh["y2"] - fh["y1"]) * (x - fh["x1"]) / (fh["x2"] - fh["x1"])
+
+    def below_at(x: float, cur_y: float) -> tuple[dict | None, float]:
+        best = None
+        comp = bottom
+        for fh in floors:
+            if fh["lo"] <= x <= fh["hi"]:
+                gy = ground_at(fh, x)
+                if comp >= gy >= cur_y + 1.0:
+                    comp = gy
+                    best = fh
+        return best, comp
+
+    spans: list[dict] = []
+    by_foothold: dict[str, dict] = {}
+    for fh in floors:
+        # 采样点必须包含所有下方平台在本段上的端点。只按固定 step 抽会漏掉
+        # 10~20px 宽的窄平台，导致“实际能跳下去”的 x 区间被误标成不能。
+        critical = {fh["lo"], fh["hi"]}
+        for other in floors:
+            if other is fh:
+                continue
+            if fh["lo"] <= other["lo"] <= fh["hi"]:
+                critical.add(other["lo"])
+            if fh["lo"] <= other["hi"] <= fh["hi"]:
+                critical.add(other["hi"])
+        xs = set(critical)
+        edges = sorted(critical)
+        for a, b in zip(edges, edges[1:]):
+            gap = b - a
+            if gap <= 0:
+                continue
+            xs.add((a + b) / 2.0)
+            pieces = max(1, int(math.ceil(gap / max(1.0, step))))
+            for j in range(1, pieces):
+                xs.add(a + gap * j / pieces)
+        sampled_x = sorted(xs)
+        rows = []
+        for x in sampled_x:
+            gy = ground_at(fh, x)
+            if map_forbidden:
+                can, reason, target, drop = False, "map_forbidden", None, None
+            elif fh["forbid"]:
+                can, reason, target, drop = False, "foothold_forbidden", None, None
+            else:
+                target_fh, nextground = below_at(x, gy)
+                if target_fh is None:
+                    can, reason, target, drop = False, "no_ground_below", None, None
+                else:
+                    d = nextground - gy
+                    if d < 600.0:
+                        can, reason, target, drop = True, "ok", target_fh["id"], round(d, 1)
+                    else:
+                        can, reason, target, drop = False, "drop_too_far", target_fh["id"], round(d, 1)
+            rows.append((x, gy, can, reason, target, drop))
+
+        start = 0
+        for i in range(1, len(rows) + 1):
+            if i == len(rows) or (rows[i][2], rows[i][3], rows[i][4]) != (rows[start][2], rows[start][3], rows[start][4]):
+                chunk = rows[start:i]
+                mid = chunk[len(chunk) // 2]
+                spans.append({
+                    "from_fh": fh["id"],
+                    "layer": fh["layer"],
+                    "x0": round(chunk[0][0], 1), "x1": round(chunk[-1][0], 1),
+                    "y0": round(chunk[0][1], 1), "y1": round(chunk[-1][1], 1),
+                    "can_down_jump": chunk[0][2], "reason": chunk[0][3],
+                    "target_fh": chunk[0][4], "drop": mid[5],
+                    "forbid_fall_down": fh["forbid"],
+                })
+                start = i
+        mid = rows[len(rows) // 2]
+        by_foothold[str(fh["id"])] = {
+            "can_down_jump": mid[2], "reason": mid[3],
+            "target_fh": mid[4], "drop": mid[5],
+        }
+
+    return {
+        "format": "wztoolkit-down-jump-v1",
+        "field_limit": field_limit,
+        "map_forbidden": map_forbidden,
+        "max_drop": 600.0,
+        "step": step,
+        "floor_count": len(floors),
+        "forbidden_floor_count": sum(1 for f in floors if f["forbid"]),
+        "can_span_count": sum(1 for s in spans if s["can_down_jump"]),
+        "by_foothold": by_foothold,
+        "spans": spans,
+    }
 
 
 def c_map_pathdata(mid: str, cls: bool = False, out: str = "") -> dict:
@@ -9445,7 +9568,8 @@ def c_map_pathdata(mid: str, cls: bool = False, out: str = "") -> dict:
       minimap.png            小地图 canvas + 客户端同款传送门(蓝圈)/NPC(绿点)标记
       minimap_mask.png       小地图静态地形遮罩（白=不透明地形，黑=透明动态区）
       annotations.json       全部标注 + 三套坐标 + 换算公式（foothold 带
-                             id/prev/next/layer 拓扑、绳梯类型、传送门目标）
+                             id/prev/next/layer 拓扑、forbidFallDown、
+                             可下跳区间/目标下层平台/落差、绳梯类型、传送门目标）
     """
     from PIL import Image
 
@@ -9453,6 +9577,7 @@ def c_map_pathdata(mid: str, cls: bool = False, out: str = "") -> dict:
     d = c_map_export(mid, preview=True, cls=bool(cls), no_bg=True)
     cache_dir = Path(d["dir"])
     mj = json.loads((cache_dir / "map.json").read_text(encoding="utf-8"))
+    down_jump = _map_down_jump_analysis(mj)
     mm = d.get("minimap") or {}
     ov = d["overlay"]
     s = float(ov.get("s") or 1.0)
@@ -9510,6 +9635,8 @@ def c_map_pathdata(mid: str, cls: bool = False, out: str = "") -> dict:
         a, b = w2f(x1, y1), w2f(x2, y2)
         e = {"id": f.get("id"), "prev": f.get("prev"), "next": f.get("next"),
              "layer": f.get("layer"),
+             "forbidFallDown": int(f.get("forbidFallDown") or 0),
+             "down_jump": down_jump["by_foothold"].get(str(f.get("id"))),
              "world": [x1, y1, x2, y2],
              "fullmap_px": [a[0], a[1], b[0], b[1]],
              # 线段没有面积，给检测框留 ±2px（约定值，不是素材边界）
@@ -9747,17 +9874,26 @@ def c_map_pathdata(mid: str, cls: bool = False, out: str = "") -> dict:
     counts = {"footholds": len(FH),
               "ladders": sum(e["type"] == "ladder" for e in LR),
               "ropes": sum(e["type"] == "rope" for e in LR),
-              "portals": len(PT), "life_points": len(LIFE), "npcs": len(NPCS)}
+              "portals": len(PT), "life_points": len(LIFE), "npcs": len(NPCS),
+              "down_jump_spans": len(down_jump["spans"]),
+              "down_jump_can_spans": down_jump["can_span_count"]}
     ann = {
         "format": "wztoolkit-pathdata", "version": PATHDATA_VER,
         "map_id": mid, "name": d.get("name", ""),
         "street_name": d.get("street_name", ""),
         "source": "cls" if cls else "nx", "link": d.get("link"),
         "classes": {"foothold": "可站立地面线段", "rope": "绳子攀爬",
-                    "ladder": "梯子攀爬", "portal": "传送点"},
+                    "ladder": "梯子攀爬", "portal": "传送点",
+                    "down_jump": "可/不可向下穿过的地面区间"},
         "notes": [
             "世界坐标 y 向下，与 WZ / 客户端一致；foothold 的 prev/next 是相邻线段 id"
             "（0 表示无），layer 是 z 层 —— 建导航图时按 prev/next 连边，绳子/梯子连接不同高度的地面。",
+            "下跳规则来自客户端 FootholdTree::update_fh 与服务端 FieldLimit.CANNOTJUMPDOWN："
+            "地图 info.fieldLimit 的 0x20000 位整图禁下跳；foothold.forbidFallDown=1 单段禁下跳；"
+            "当前 x 正下方必须存在非墙 foothold，且落差 < 600px 才可 ↓+跳 穿过。",
+            "down_jump.spans 是按 x 采样合并后的可/不可下跳区间，reason 取值："
+            "ok / map_forbidden / foothold_forbidden / no_ground_below / drop_too_far；"
+            "footholds[].down_jump 是该段中点的快速摘要。",
             "bbox_* 里的 ±2 / bbox_pad 只是给检测框留面积：WZ 原始数据是线段 / 中心线，不是方框。",
             "ladders_ropes[].bbox_pad 是约定半宽（梯子 14 / 绳子 7 世界像素），不是精确素材宽度。",
             "portals[].target_map = 999999999 表示出生点 / 无跨图目标；pt=2 是游戏里可见的传送口。",
@@ -9784,6 +9920,7 @@ def c_map_pathdata(mid: str, cls: bool = False, out: str = "") -> dict:
         },
         "fullmap": {**im_size, "minx": minx, "miny": miny, "s": s,
                     "file": "fullmap.png" if full_png else None},
+        "down_jump": down_jump,
         "minimap": ({"file": "minimap.png",
                      "mask_file": ("minimap_mask.png"
                                    if mm_mask_file is not None else None),

@@ -420,7 +420,8 @@ class ClsMapSource:
                             "x1": self._get(p, "x1", 0), "y1": self._get(p, "y1", 0),
                             "x2": self._get(p, "x2", 0), "y2": self._get(p, "y2", 0),
                             "prev": self._get(p, "prev", 0), "next": self._get(p, "next", 0),
-                            "layer": layer})
+                            "layer": layer,
+                            "forbidFallDown": int(self._get(p, "forbidFallDown", 0) or 0)})
 
         # ---- ladderRope ----
         lr = self._child(page, root, "ladderRope")
