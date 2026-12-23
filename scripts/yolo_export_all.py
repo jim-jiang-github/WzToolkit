@@ -23,7 +23,8 @@ sys.path.insert(0, str(ROOT / "src"))
 import wztool  # noqa: E402
 
 LAYOUTS = 2          # 用户 2026-11-17 00:26：布局 4 体积太大，改 2（减半）
-FLAGS = {"mob": True, "boss": True, "drop": True, "player": True}
+FLAGS = {"mob": True, "boss": True, "drop": True, "player": True,
+         "skill_hit": True, "drop_pile": True}
 VAL_PCT = 0          # 用户 2026-11-17：验证集取消，全部进 train（校对走训后本地生成对比）
 SIZE = (1366, 768)
 MAX_VIEWS = 32

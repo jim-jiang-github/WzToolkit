@@ -7471,7 +7471,8 @@ def _composite_mobs(ws: Path, outdir: Path | None, mj: dict, base_png, seed: str
 
 
 def _composite_drops(outdir: Path | None, mj: dict, base_png, seed: str,
-                     no_bg: bool = False):
+                     no_bg: bool = False, mob_places: list[dict] | None = None,
+                     pile_drops: bool = False):
     """在合成图（通常已带怪）上再撒一层**关联掉落物**。
 
     规则（挂机训练数据的真实性要求）：
@@ -7484,6 +7485,9 @@ def _composite_drops(outdir: Path | None, mj: dict, base_png, seed: str,
       没条目的怪按等级估算——低级图只出铜板）+ 1~3 件道具
       （按 chance 加权抽，图标缺的跳过）；
       金币档位按客户端 MapDrops 规则（>49 金 / >99 捆 / >999 袋）选贴图。
+    - 开启 pile_drops 时，再按 mob_places 在部分怪物脚下叠 4~12 件密集掉落，
+      专门模拟挂机时掉落物压住怪物脚底、遮挡下半身导致漏检的场景。
+      掉落仍只取当前地图真实可掉道具，框标注保留怪物本体与每件掉落。
     返回 (out_png, places)；places 是每件掉落的像素框（YOLO 标注直接用）。
     """
     from PIL import Image
@@ -7561,13 +7565,41 @@ def _composite_drops(outdir: Path | None, mj: dict, base_png, seed: str,
             icon_cache[itemid] = Image.open(p).convert("RGBA") if p.is_file() else None
         return icon_cache[itemid]
 
-    def _place(img: Image.Image, x: float, gy: float, itemid: int):
+    def _coin_icon(mob: int) -> tuple[Image.Image, int] | None:
+        if not meso_tiers:
+            return None
+        mq = meso_q.get(mob)
+        if mq:
+            amount = rng.randint(max(1, int(mq[0])), int(mq[1]))
+        else:
+            lv = (_mob_stat_table().get(mob) or [1])[0] or 1
+            amount = max(1, round(lv * rng.uniform(2.0, 6.0)))
+        tier = 3 if amount > 999 else 2 if amount > 99 else 1 if amount > 49 else 0
+        fr = rng.randrange(4)
+        p = CLS_ICONS / f"meso_{tier}_{fr}.png"
+        img = Image.open(p).convert("RGBA") if p.is_file() else None
+        return (img, tier) if img is not None else None
+
+    def _pick_item(items: list[dict]) -> dict | None:
+        if not items:
+            return None
+        tot = sum(e["c"] for e in items) or 1
+        r = rng.random() * tot
+        for e in items:
+            r -= e["c"]
+            if r <= 0:
+                return e
+        return items[-1]
+
+    def _place(img: Image.Image, x: float, gy: float, itemid: int,
+               pile: bool = False, pile_mob: str = ""):
         px = round(x - minx - img.width / 2)
         py = round(gy - miny - img.height)
         im.alpha_composite(img, (px, py))
         taken.append((x - img.width / 2, x + img.width / 2, gy))
         places.append({"item": itemid, "x": px, "y": py,
-                       "w": img.width, "h": img.height})
+                       "w": img.width, "h": img.height,
+                       "pile": pile, "pile_mob": pile_mob})
 
     for l in life:
         mob = int(str(l.get("id", "")).lstrip("0") or 0)
@@ -7591,33 +7623,20 @@ def _composite_drops(outdir: Path | None, mj: dict, base_png, seed: str,
         # 没条目的怪按等级估算（服务端掉落表只给 513/949 只怪记了金币区间，
         # 经典怪普遍没记——真机里它们也掉几个铜板）。等级估算封顶低级图
         # 只出铜板，绝不会再像旧随机逻辑摇出钱袋子。
-        mq = meso_q.get(mob)
-        if rng.random() < 0.8 and meso_tiers:
-            if mq:
-                amount = rng.randint(max(1, int(mq[0])), int(mq[1]))
-            else:
-                lv = (_mob_stat_table().get(mob) or [1])[0] or 1
-                amount = max(1, round(lv * rng.uniform(2.0, 6.0)))
-            tier = 3 if amount > 999 else 2 if amount > 99 else 1 if amount > 49 else 0
-            fr = rng.randrange(4)
-            p = CLS_ICONS / f"meso_{tier}_{fr}.png"
-            if p.is_file():
-                coin = Image.open(p).convert("RGBA")
+        if rng.random() < 0.8:
+            got = _coin_icon(mob)
+            if got is not None:
+                coin, tier = got
                 x = _free_x(cx + rng.uniform(-14, 14), base_y, gy0, coin.width, lo, hi)
                 gy = _ground(x, base_y) or gy0
                 _place(coin, x, gy, -tier - 1)
         if not items:
             continue
         # 道具 1~3 件（chance 加权），同排已占就自动挪开
-        tot = sum(e["c"] for e in items) or 1
         for _ in range(rng.randint(1, 3)):
-            r = rng.random() * tot
-            e = items[-1]
-            for cand in items:
-                r -= cand["c"]
-                if r <= 0:
-                    e = cand
-                    break
+            e = _pick_item(items)
+            if e is None:
+                continue
             ic = _icon(e["i"])
             if ic is None:
                 continue
@@ -7626,6 +7645,45 @@ def _composite_drops(outdir: Path | None, mj: dict, base_png, seed: str,
             if gy is None:
                 gy = gy0
             _place(ic, x, gy, e["i"])
+    if pile_drops and mob_places:
+        # 挂机画面常见状态：怪物脚下压着一小堆刚掉的金币和道具，允许互相重叠。
+        # 坐标从 already-composited mob_places 反推回世界坐标，保证紧贴脚底。
+        budget = 48
+        for mp in mob_places:
+            if budget <= 0 or rng.random() > 0.65:
+                continue
+            kind = str(mp.get("kind") or "")
+            mob = int(kind)
+            table = drops.get(mob) or []
+            items = [e for e in table
+                     if e["i"] and (CLS_ICONS / f"{e['i']:08d}.png").is_file()]
+            if not items:
+                continue
+            foot_x = float(mp.get("x") or 0) + minx + float(mp.get("w") or 0) / 2
+            foot_y = float(mp.get("y") or 0) + float(mp.get("h") or 0) + miny
+            gy_anchor = _ground(foot_x, foot_y) or foot_y
+            spread = max(18.0, float(mp.get("w") or 20) * 0.55)
+            for _ in range(min(budget, rng.randint(4, 12))):
+                if rng.random() < 0.25:
+                    got = _coin_icon(mob)
+                    ic, tier = got if got is not None else (None, 0)
+                    itemid = -tier - 1
+                else:
+                    e = _pick_item(items)
+                    ic = _icon(e["i"]) if e else None
+                    itemid = int(e["i"]) if e else 0
+                if ic is None:
+                    continue
+                x = foot_x + rng.uniform(-spread, spread)
+                gy = _ground(x, foot_y) or gy_anchor
+                # 轻微上下错层，但底边始终贴着脚底附近的地面
+                px = round(x - minx - ic.width / 2)
+                py = round(gy - miny - ic.height + rng.randint(-4, 2))
+                im.alpha_composite(ic, (px, py))
+                places.append({"item": itemid, "x": px, "y": py,
+                               "w": ic.width, "h": ic.height,
+                               "pile": True, "pile_mob": kind})
+                budget -= 1
     if not places:
         return im, []
     if outdir is None:
@@ -10431,6 +10489,8 @@ _Y_README_TXT = """WzToolkit YOLO 训练包（导出即得，双击即训）
   一个 .pt 都没有时才让 ultralytics 联网下载 yolo11s.pt（需要能访问 GitHub）。
 
 结果：train\\weights\\best.pt（最优权重）、train\\results.png（loss/mAP 曲线）。
+本轮默认包含两类抗干扰样本：按怪物等级匹配的 hit 命中特效（怪物框仍按本体
+标注），以及怪物脚下 4~12 件密集掉落堆叠（掉落框与怪物框同时保留）。
 重跑：直接再双击，新一轮结果存到 train2\\、train3\\……不会覆盖旧结果。
 改参：右键 train.bat → 编辑，改 EPOCHS（轮数）。IMGSZ 已按导出分辨率预置，一般不用动。
 整个包（含 .pyruntime）可以拷到任何 Windows 机器直接双击训练。
@@ -10583,7 +10643,8 @@ def _yolo_windows_query(mid: str, size: str = "", cls: bool = False) -> dict:
 _yview_cache: dict = {}
 
 
-def _yolo_composite(mid: str, cls: bool, seed: str, skill_hits: bool = False):
+def _yolo_composite(mid: str, cls: bool, seed: str, skill_hits: bool = False,
+                    pile_drops: bool = False):
     """整图合成（底图 + 怪物 + 掉落 + 0~5 随机玩家，布局由 seed 决定）→ PIL Image。
 
     精调页右侧「实时画面」用：一次渲染整张合成图，前端本地裁剪窗口 —— 拖窗口时
@@ -10591,7 +10652,7 @@ def _yolo_composite(mid: str, cls: bool, seed: str, skill_hits: bool = False):
     才重新合成。
     """
     from PIL import Image
-    key = (str(mid), bool(cls), str(seed), bool(skill_hits))
+    key = (str(mid), bool(cls), str(seed), bool(skill_hits), bool(pile_drops))
     ent = _yview_cache.get("cur")
     if ent and ent[0] == key:
         return ent[1]
@@ -10609,7 +10670,8 @@ def _yolo_composite(mid: str, cls: bool, seed: str, skill_hits: bool = False):
     got, places = _composite_mobs(_need_ws(), None, mj, im, lay, 1, cls=bool(cls),
                                   skill_hits=bool(hit_pool), hit_pool=hit_pool)
     im = got if got is not None else im
-    got, _ = _composite_drops(None, mj, im, lay)
+    got, _ = _composite_drops(None, mj, im, lay, mob_places=places,
+                              pile_drops=bool(pile_drops))
     im = got if got is not None else im
     got, _ = _composite_players(None, mj, im, lay, pets=True,
                                 player_range=(0, 10))
@@ -10754,6 +10816,9 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
                 )
         else:
             _yolo_log("skill-hit pool empty: no target-layer effect frames are available")
+    pile_drops = bool(flags.get("drop_pile", False))
+    if pile_drops:
+        _yolo_log("dense foot-drop piles enabled: stacked drops around monster feet")
 
     ann = None
     try:
@@ -10895,7 +10960,9 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
                                                 hit_pool=hit_pool)
                         im = got if got is not None else im
                         if flags["drop"]:
-                            got, pls_d = _composite_drops(None, mj, im, lay)
+                            got, pls_d = _composite_drops(None, mj, im, lay,
+                                                          mob_places=mobs,
+                                                          pile_drops=pile_drops)
                             im = got if got is not None else im
                             shared_boxes += [(2, p) for p in pls_d]
                         if flags["player"]:
@@ -10972,7 +11039,9 @@ def _yolo_run(maps: list, mode: str, layouts: int, sizes: list,
                                                 hit_pool=hit_pool)
                             wim = got if got is not None else wim
                             if flags["drop"]:
-                                got, pls_d = _composite_drops(None, mj, wim, wlay)
+                                got, pls_d = _composite_drops(None, mj, wim, wlay,
+                                                              mob_places=mobs,
+                                                              pile_drops=pile_drops)
                                 wim = got if got is not None else wim
                                 wboxes += [(2, p) for p in pls_d]
                             if flags["player"]:
@@ -11205,7 +11274,8 @@ def c_yolo_export(body: dict) -> dict:
     flags = {k: bool(body.get(k, True)) for k in ("mob", "boss", "drop", "player")}
     if not any(flags.values()):
         raise CliError("至少选一个类别", 2)
-    flags["skill_hit"] = bool(body.get("skill_hit", False))
+    flags["skill_hit"] = bool(body.get("skill_hit", True))
+    flags["drop_pile"] = bool(body.get("drop_pile", True))
     # 手动精调窗口：{地图id: [[left, top, W, H], ...]}（前端 YOLO 面板拖好的）
     windows: dict = {}
     for k, v in (body.get("windows") or {}).items():
@@ -11260,7 +11330,7 @@ def c_yolo_export(body: dict) -> dict:
             "auto_zip": auto_zip, "keepawake": keepawake,
             "total": 0, "layouts": layouts, "val_views": val_views,
             "sizes": sizes, "workers": workers,
-            "skill_hit": flags["skill_hit"]}
+            "skill_hit": flags["skill_hit"], "drop_pile": flags["drop_pile"]}
 
 
 # 验证集布局序号从 9000 起：训练集 li 只在 0..8，seed 绝不重合，保证验证画面
@@ -11288,7 +11358,8 @@ def c_yolo_export_val(body: dict) -> dict:
     flags = {k: bool(body.get(k, True)) for k in ("mob", "boss", "drop", "player")}
     if not any(flags.values()):
         raise CliError("至少选一个类别", 2)
-    flags["skill_hit"] = bool(body.get("skill_hit", False))
+    flags["skill_hit"] = bool(body.get("skill_hit", True))
+    flags["drop_pile"] = bool(body.get("drop_pile", True))
     _vv = body.get("val_views")
     val_views = max(0, min(64, int(_vv))) if _vv not in (None, "") else 8
     workers = max(1, min(16, int(body.get("workers") or 4)))
@@ -11311,6 +11382,7 @@ def c_yolo_export_val(body: dict) -> dict:
     return {"started": True, "kind": "val", "maps": len(maps),
             "size": f"{W}x{H}", "val_views": val_views,
             "layouts": 1, "workers": workers, "skill_hit": flags["skill_hit"],
+            "drop_pile": flags["drop_pile"],
             "out_root": str(EXPORTS / "yolo-val")}
 
 
@@ -11565,7 +11637,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 val = _yolo_composite(mid.strip(),
                                       (qs.get("cls") or ["0"])[0] in ("1", "true", "yes"),
                                       (qs.get("seed") or [""])[0],
-                                      (qs.get("hit") or ["0"])[0] in ("1", "true", "yes"))
+                                      (qs.get("hit") or ["0"])[0] in ("1", "true", "yes"),
+                                      (qs.get("pile") or ["0"])[0] in ("1", "true", "yes"))
                 im, backs, tex = val[0], val[1], val[2]
                 minx, miny = val[3], val[4]
                 rect = [(qs.get(k) or [""])[0] for k in ("l", "t", "w", "h")]

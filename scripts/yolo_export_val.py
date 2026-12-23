@@ -27,7 +27,8 @@ sys.path.insert(0, str(ROOT / ".pylibs"))
 
 import wztool  # noqa: E402
 
-FLAGS = {"mob": True, "boss": True, "drop": True, "player": True}
+FLAGS = {"mob": True, "boss": True, "drop": True, "player": True,
+         "skill_hit": True, "drop_pile": True}
 VIEWS = 8
 WORKERS = 4
 SAMPLE = 0

@@ -994,7 +994,8 @@
             <label><input type="checkbox" id="yl-cfg-boss" checked> BOSS</label>
             <label><input type="checkbox" id="yl-cfg-drop" checked> 掉落</label>
             <label><input type="checkbox" id="yl-cfg-player" checked> 玩家</label>
-            <label title="只取攻击技能的 hit 命中层（及同一技能附带的 mob 目标层），不包含 affected 增益/状态层；按怪物等级匹配对应职业阶段，让怪物在攻击特效遮挡时仍可被检测。标注框仍只框怪物本体。"><input type="checkbox" id="yl-cfg-skillhit"> 怪物命中特效（按等级匹配）</label>
+            <label title="只取攻击技能的 hit 命中层（及同一技能附带的 mob 目标层），不包含 affected 增益/状态层；按怪物等级匹配对应职业阶段，让怪物在攻击特效遮挡时仍可被检测。标注框仍只框怪物本体。"><input type="checkbox" id="yl-cfg-skillhit" checked> 怪物命中特效（按等级匹配）</label>
+            <label title="在部分怪物脚下叠 4~12 件本图真实可掉金币/道具，模拟挂机时掉落物压住怪物脚底、遮挡下半身造成漏检的情况；怪物框和掉落框都照常写入 YOLO 标注。"><input type="checkbox" id="yl-cfg-droppile" checked> 脚下密集掉落堆叠</label>
             <label title="边导出边打包：每张图落盘后立刻追加进 .exports/yolo/&lt;轮次&gt;.zip（JPEG 已压缩，只归档不再压）。导出结束 ZIP 直接可用；中途停止/崩溃，已入包的部分仍可正常解压"><input type="checkbox" id="yl-cfg-zip" checked> 边导出边打包 ZIP</label>
             <label title="导出期间调用 Windows 电源管理 API 持续重置空闲计时器，防止系统自动睡眠/休眠把整轮导出冻住；导出完成或点停止后自动恢复默认策略。只挡『空闲自动睡眠』：手动点睡眠、合上笔记本盖子、电池耗尽仍会睡。屏幕照常可以按电源策略关闭"><input type="checkbox" id="yl-cfg-awake" checked> 导出时阻止系统休眠</label>
             <div class="muted" style="font-size:11.5px;margin-top:8px;border-top:1px solid var(--line);padding-top:7px">
@@ -1789,7 +1790,7 @@ async function imgDoSearch(seq, pop) {
       const tag = !isCls ? ""
         : r.mod ? ' <span class="ok" style="font-size:11px">→ 现代版同一张图</span>'
         : r.alt ? ` <span class="ok" style="font-size:11px">→ 现代版同名图 ${r.alt}</span>`
-        : ' <span class="muted" style="font-size:11px">现代版没有这张图</span>';
+        : '';
       return `
       <div class="isres${isCls ? " cls" : ""}${canOpen ? " op" : ""}" data-id="${r.id}" data-open="${r.open || ""}"
         ${!canOpen ? 'title="怀旧服独有图：点开怀旧服数据里的大地图"' : (r.alt ? `title="按地图名对上的现代版 ${r.alt}，可能已改版"` : 'title="点开现代版数据里的同一张大地图（导出/预览）"')}
@@ -5684,7 +5685,7 @@ function yoloAllMobMaps(cls = CLSMODE) {
 
 /* ---- 导出设置（⚙ 弹层）：全量导出的参数，改完即存 localStorage ---- */
 const YLCFG = { lay: 2, maxv: 32, valv: 8, size: "1366x768", workers: 4, zip: true, awake: true,
-                mob: true, boss: true, drop: true, player: true, skillhit: false };
+                mob: true, boss: true, drop: true, player: true, skillhit: true, droppile: true };
 const YLCFG_KEY = "wz-yl-cfg-v1";
 
 /* 所选分辨率的 [宽, 高]（如 "736x736" → [736, 736]） */
@@ -5700,7 +5701,7 @@ function ylCfgSave() {
   YLCFG.valv = Math.max(0, Math.min(64, parseInt($("#yl-cfg-valv").value, 10) || 0));
   YLCFG.workers = Math.max(1, Math.min(16, parseInt($("#yl-cfg-workers").value, 10) || 4));
   YLCFG.size = $("#yl-cfg-size").value || "1366x768";
-  for (const k of ["mob", "boss", "drop", "player", "skillhit"])
+  for (const k of ["mob", "boss", "drop", "player", "skillhit", "droppile"])
     YLCFG[k] = $("#yl-cfg-" + k).checked;
   YLCFG.zip = $("#yl-cfg-zip").checked;
   YLCFG.awake = $("#yl-cfg-awake").checked;
@@ -5720,6 +5721,14 @@ function ylCfgLoad() {
     const s = JSON.parse(localStorage.getItem(YLCFG_KEY) || "{}");
     for (const k of Object.keys(YLCFG)) if (k in s) YLCFG[k] = s[k];
   } catch (e) {}
+  // 一次性把两类抗干扰样本从「默认关」升级为「默认开」，之后仍允许手动关闭
+  let hardfix = false;
+  try { hardfix = localStorage.getItem("wz-yl-hardfix-v2") !== "1"; } catch (e) {}
+  if (hardfix) {
+    YLCFG.skillhit = true;
+    YLCFG.droppile = true;
+    try { localStorage.setItem("wz-yl-hardfix-v2", "1"); } catch (e) {}
+  }
   // 旧配置可能存了 >4 的线程数（上限已收到 4）→ 钳制，避免输入框显示越界值
   YLCFG.workers = Math.max(1, Math.min(16, parseInt(YLCFG.workers, 10) || 4));
   YLCFG.valv = Math.max(0, Math.min(64, parseInt(YLCFG.valv, 10) || 0));
@@ -5733,7 +5742,7 @@ function ylCfgLoad() {
     szSel.value = "1366x768";
     YLCFG.size = "1366x768";
   }
-  for (const k of ["mob", "boss", "drop", "player", "skillhit"])
+  for (const k of ["mob", "boss", "drop", "player", "skillhit", "droppile"])
     $("#yl-cfg-" + k).checked = YLCFG[k];
   $("#yl-cfg-zip").checked = YLCFG.zip;
   $("#yl-cfg-awake").checked = YLCFG.awake;
@@ -5937,7 +5946,7 @@ function ylFetchHitInfo(key, w, hit) {
   }
   ylPaintHitInfo([], "loading");
   const q = `/api/yolo/composite-info?id=${YL.mapid}&cls=${YL.cls ? 1 : 0}`
-    + `&seed=${YL.seed}:${YL.sel}&hit=${hit}`
+    + `&seed=${YL.seed}:${YL.sel}&hit=${hit}&pile=${YLCFG.droppile ? 1 : 0}`
     + `&l=${w[0]}&t=${w[1]}&w=${w[2]}&h=${w[3]}`;
   api(q).then((d) => {
     if (YL.viewKey !== key) return;
@@ -5997,7 +6006,7 @@ function ylView() {
     };
     YL.viewKey = myKey;
     img.src = `/api/yolo/composite?id=${YL.mapid}&cls=${YL.cls ? 1 : 0}`
-            + `&seed=${YL.seed}:${sel}&hit=${hit}`
+            + `&seed=${YL.seed}:${sel}&hit=${hit}&pile=${YLCFG.droppile ? 1 : 0}`
             + `&l=${w[0]}&t=${w[1]}&w=${w[2]}&h=${w[3]}`;
   }, 120);
 }
@@ -6200,7 +6209,7 @@ async function yoloStart() {
       val_views: YLCFG.valv,
       workers: YLCFG.workers, auto_zip: YLCFG.zip, keepawake: YLCFG.awake,
       mob: YLCFG.mob, boss: YLCFG.boss, drop: YLCFG.drop, player: YLCFG.player,
-      skill_hit: YLCFG.skillhit,
+      skill_hit: YLCFG.skillhit, drop_pile: YLCFG.droppile,
     };
     // 当前地图手动精调过窗口 → 这张图按你摆的位置导，其余图自动采样
     if (mapRef && YL.win.length && YL.mapid === String(mapRef.id))
