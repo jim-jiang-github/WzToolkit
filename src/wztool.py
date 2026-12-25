@@ -9065,6 +9065,7 @@ def _map_export_inner(ws: Path, mid: str, preview: bool, mobs: bool, density: in
                "x": float(l.get("x", 0)),
                # 客户端同款落地：y 只是出生参考点，真正站的是 cy（fh 指向的地面 y）
                "y": float(l.get("cy") if l.get("fh") and l.get("cy") is not None else l.get("y", 0)),
+               "fh": int(l.get("fh") or 0),
                # rx0/rx1 是客户端给这只怪划定的巡逻区间（随机摆怪用）
                "rx0": (float(l["rx0"]) if l.get("rx0") is not None else None),
                "rx1": (float(l["rx1"]) if l.get("rx1") is not None else None),
@@ -9434,7 +9435,7 @@ def cmd_map_minimap(a) -> int:
 # 地形(foothold) / 绳梯 / 传送门 / NPC 标注。大图合成真实 NPC 立绘与传送门素材，
 # 小地图复用客户端 HUD 标记，坐标与预览小地图同源；所有几何同时给 3 套坐标（世界 / 整图像素 /
 # 小地图像素）并写明换算公式，避免下游各自猜坐标系。
-PATHDATA_VER = 10
+PATHDATA_VER = 11
 
 
 def _map_down_jump_analysis(mj: dict, step: float = 20.0) -> dict:
@@ -9560,6 +9561,96 @@ def _map_down_jump_analysis(mj: dict, step: float = 20.0) -> dict:
     }
 
 
+def _map_spawn_analysis(mj: dict) -> dict:
+    """按地图静态 life 表计算每个 foothold 的刷怪点和巡逻覆盖。"""
+    fhs: dict[int, dict] = {}
+    floor_ids: set[int] = set()
+    for f in mj.get("foothold") or []:
+        try:
+            fid = int(f.get("id") or 0)
+            x1, x2 = float(f["x1"]), float(f["x2"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        fhs[fid] = f
+        if abs(x2 - x1) >= 1e-6:
+            floor_ids.add(fid)
+
+    direct: dict[int, set[str]] = {}
+    patrol: dict[int, set[str]] = {}
+    mobs = [l for l in (mj.get("life") or []) if l.get("type") == "m"]
+
+    for life in mobs:
+        try:
+            start = int(life.get("fh") or 0)
+        except (TypeError, ValueError):
+            continue
+        if start not in fhs:
+            continue
+        mid = str(life.get("id") or "").lstrip("0") or "0"
+        direct.setdefault(start, set()).add(mid)
+
+        x = float(life.get("x") or 0)
+        rx0, rx1 = life.get("rx0"), life.get("rx1")
+        if rx0 is not None and rx1 is not None:
+            range_x0, range_x1 = sorted((float(rx0), float(rx1)))
+        else:
+            range_x0 = range_x1 = x
+
+        stack = [start]
+        seen: set[int] = set()
+        while stack:
+            fid = stack.pop()
+            if fid in seen or fid not in fhs:
+                continue
+            seen.add(fid)
+            fh = fhs[fid]
+            try:
+                x1, x2 = float(fh["x1"]), float(fh["x2"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if abs(x2 - x1) < 1e-6:
+                continue                       # 墙段不参与怪物巡逻
+            lo, hi = sorted((x1, x2))
+            if fid == start or (hi >= range_x0 and lo <= range_x1):
+                patrol.setdefault(fid, set()).add(mid)
+            for nxt in (fh.get("prev"), fh.get("next")):
+                try:
+                    nxt_id = int(nxt or 0)
+                except (TypeError, ValueError):
+                    continue
+                if nxt_id and nxt_id not in seen:
+                    stack.append(nxt_id)
+
+    ordered_floors = sorted(floor_ids)
+    by_foothold: dict[str, dict] = {}
+    for fid in sorted(fhs):
+        direct_ids = sorted(direct.get(fid, set()))
+        patrol_ids = sorted(patrol.get(fid, set()))
+        by_foothold[str(fid)] = {
+            "direct_mob_spawn": bool(direct_ids),
+            "patrol_covered": bool(patrol_ids),
+            "mob_ids": sorted(set(direct_ids) | set(patrol_ids)),
+        }
+
+    direct_fhs = [fid for fid in ordered_floors if direct.get(fid)]
+    patrol_fhs = [fid for fid in ordered_floors if patrol.get(fid)]
+    no_direct = [fid for fid in ordered_floors if not direct.get(fid)]
+    no_spawn = [fid for fid in ordered_floors if not patrol.get(fid)]
+    summary = {
+        "life_count": len(mobs),
+        "floor_count": len(ordered_floors),
+        "direct_spawn_count": len(direct_fhs),
+        "patrol_covered_count": len(patrol_fhs),
+        "no_spawn_count": len(no_spawn),
+        "direct_spawn_footholds": direct_fhs,
+        "patrol_covered_footholds": patrol_fhs,
+        "no_direct_spawn_footholds": no_direct,
+        "no_spawn_footholds": no_spawn,
+        "mob_ids": sorted({mob_id for ids in patrol.values() for mob_id in ids}),
+    }
+    return {"by_foothold": by_foothold, "summary": summary}
+
+
 def c_map_pathdata(mid: str, cls: bool = False, out: str = "") -> dict:
     """导出当前地图的寻路数据包 → .exports/pathdata/mod|cls/<id>/。
 
@@ -9578,6 +9669,7 @@ def c_map_pathdata(mid: str, cls: bool = False, out: str = "") -> dict:
     cache_dir = Path(d["dir"])
     mj = json.loads((cache_dir / "map.json").read_text(encoding="utf-8"))
     down_jump = _map_down_jump_analysis(mj)
+    spawn_analysis = _map_spawn_analysis(mj)
     mm = d.get("minimap") or {}
     ov = d["overlay"]
     s = float(ov.get("s") or 1.0)
@@ -9637,6 +9729,7 @@ def c_map_pathdata(mid: str, cls: bool = False, out: str = "") -> dict:
              "layer": f.get("layer"),
              "forbidFallDown": int(f.get("forbidFallDown") or 0),
              "down_jump": down_jump["by_foothold"].get(str(f.get("id"))),
+             "spawn": spawn_analysis["by_foothold"].get(str(f.get("id"))),
              "world": [x1, y1, x2, y2],
              "fullmap_px": [a[0], a[1], b[0], b[1]],
              # 线段没有面积，给检测框留 ±2px（约定值，不是素材边界）
@@ -9700,6 +9793,7 @@ def c_map_pathdata(mid: str, cls: bool = False, out: str = "") -> dict:
         a = w2f(x, y)
         e = {"type": "m", "id": l.get("id"), "name": l.get("name", ""),
              "lv": l.get("lv"), "rx0": l.get("rx0"), "rx1": l.get("rx1"),
+             "fh": int(l.get("fh") or 0),
              "world": [x, y], "fullmap_px": [a[0], a[1]]}
         m1 = w2m(x, y)
         if m1:
@@ -9876,7 +9970,10 @@ def c_map_pathdata(mid: str, cls: bool = False, out: str = "") -> dict:
               "ropes": sum(e["type"] == "rope" for e in LR),
               "portals": len(PT), "life_points": len(LIFE), "npcs": len(NPCS),
               "down_jump_spans": len(down_jump["spans"]),
-              "down_jump_can_spans": down_jump["can_span_count"]}
+              "down_jump_can_spans": down_jump["can_span_count"],
+              "direct_spawn_footholds": spawn_analysis["summary"]["direct_spawn_count"],
+              "patrol_covered_footholds": spawn_analysis["summary"]["patrol_covered_count"],
+              "no_spawn_footholds": spawn_analysis["summary"]["no_spawn_count"]}
     ann = {
         "format": "wztoolkit-pathdata", "version": PATHDATA_VER,
         "map_id": mid, "name": d.get("name", ""),
@@ -9884,7 +9981,8 @@ def c_map_pathdata(mid: str, cls: bool = False, out: str = "") -> dict:
         "source": "cls" if cls else "nx", "link": d.get("link"),
         "classes": {"foothold": "可站立地面线段", "rope": "绳子攀爬",
                     "ladder": "梯子攀爬", "portal": "传送点",
-                    "down_jump": "可/不可向下穿过的地面区间"},
+                    "down_jump": "可/不可向下穿过的地面区间",
+                    "spawn": "static monster spawn and patrol coverage"},
         "notes": [
             "世界坐标 y 向下，与 WZ / 客户端一致；foothold 的 prev/next 是相邻线段 id"
             "（0 表示无），layer 是 z 层 —— 建导航图时按 prev/next 连边，绳子/梯子连接不同高度的地面。",
@@ -9894,6 +9992,10 @@ def c_map_pathdata(mid: str, cls: bool = False, out: str = "") -> dict:
             "down_jump.spans 是按 x 采样合并后的可/不可下跳区间，reason 取值："
             "ok / map_forbidden / foothold_forbidden / no_ground_below / drop_too_far；"
             "footholds[].down_jump 是该段中点的快速摘要。",
+            "footholds[].spawn.direct_mob_spawn 表示 life.type=m 是否直接刷在该段；"
+            "patrol_covered 表示静态刷怪点的 rx0~rx1 巡逻范围沿 prev/next 地面链是否覆盖该段；"
+            "mob_ids 是直接刷怪与巡逻覆盖到的怪物 id 并集。spawn_summary.no_spawn_footholds "
+            "列出没有任何静态怪物刷点或巡逻覆盖的非墙 foothold。",
             "bbox_* 里的 ±2 / bbox_pad 只是给检测框留面积：WZ 原始数据是线段 / 中心线，不是方框。",
             "ladders_ropes[].bbox_pad 是约定半宽（梯子 14 / 绳子 7 世界像素），不是精确素材宽度。",
             "portals[].target_map = 999999999 表示出生点 / 无跨图目标；pt=2 是游戏里可见的传送口。",
@@ -9921,6 +10023,7 @@ def c_map_pathdata(mid: str, cls: bool = False, out: str = "") -> dict:
         "fullmap": {**im_size, "minx": minx, "miny": miny, "s": s,
                     "file": "fullmap.png" if full_png else None},
         "down_jump": down_jump,
+        "spawn_summary": spawn_analysis["summary"],
         "minimap": ({"file": "minimap.png",
                      "mask_file": ("minimap_mask.png"
                                    if mm_mask_file is not None else None),
